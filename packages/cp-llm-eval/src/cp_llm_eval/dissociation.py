@@ -13,8 +13,8 @@ def guard_records(
     """Refuse unless every record was made from one of `entries`'s fact tables.
 
     A rebuilt corpus that differs anywhere means the stored narratives were
-    written about different numbers, and every count below would be describing
-    a corpus that no longer exists. This runs before anything else.
+    written about different numbers, and any analysis built on these records would
+    be describing a corpus that no longer exists. This runs before anything else.
     """
     by_id = {entry.case_id: entry for entry in entries}
     for record in records:
