@@ -15,8 +15,10 @@ import numpy as np
 from cp_simulation.donor_scenarios import DONOR_SCENARIOS, build_donor_scenario
 from cp_simulation.oracle import oracle_ate, oracle_att
 from cp_simulation.panel_scenarios import PANEL_PROTOCOLS, build_panel_scenario
+from cp_simulation.panel_truth import SimulatedPanel
 from cp_simulation.params import ScenarioParams
 from cp_simulation.scenarios import build_scenario
+from cp_simulation.truth import SimulatedDataset
 
 from cp_llm_eval.corpus import (
     CROSS_SECTION_N_UNITS,
@@ -51,40 +53,35 @@ def matched_truth(truth: Mapping[str, float], estimand: str) -> float:
     return truth[key]
 
 
-def _cross(scenario_id: str, strength: float, n_units: int) -> dict[str, float]:
+Simulated = SimulatedDataset | SimulatedPanel
+
+
+def _cross(scenario_id: str, strength: float, n_units: int) -> SimulatedDataset:
     params = ScenarioParams(confounding_strength=strength)
     rng = np.random.default_rng(SEED)
-    simulated = build_scenario(scenario_id, params).generate(n_units, rng)
-    # The oracle readers, as `resolve_cell` does, not the declared fields.
-    return {"ATE": oracle_ate(simulated), "ATT": oracle_att(simulated)}
+    return build_scenario(scenario_id, params).generate(n_units, rng)
 
 
-def _panel(scenario_id: str) -> dict[str, float]:
+def _panel(scenario_id: str) -> SimulatedPanel:
     n_units, n_periods = PANEL_PROTOCOLS.get(scenario_id, (PANEL_N_UNITS, PANEL_N_PERIODS))
-    panel = build_panel_scenario(scenario_id).generate(
+    return build_panel_scenario(scenario_id).generate(
         n_units=n_units, n_periods=n_periods, rng=np.random.default_rng(SEED)
     )
-    return {"ATT": float(panel.truth.true_att_overall)}
 
 
-def _donor(scenario_id: str) -> dict[str, float]:
+def _donor(scenario_id: str) -> SimulatedPanel:
     spec = DONOR_SCENARIOS[scenario_id]
-    panel = build_donor_scenario(scenario_id).generate(
+    return build_donor_scenario(scenario_id).generate(
         n_units=spec.n_units, n_periods=spec.n_periods, rng=np.random.default_rng(SEED)
     )
-    return {"ATT": float(panel.truth.true_att_overall)}
 
 
-def case_truth(case_id: str) -> dict[str, float]:
-    """The true quantity per estimand for the population `case_id` came from.
+def _simulate(case_id: str) -> Simulated:
+    """Regenerate the population `case_id` was fitted on, dataset and truth together.
 
-    Same generator and parameters `cp_llm_eval.corpus` fitted, and the same
-    shape and construction as `cp_evaluation.resolve.resolve_cell`: ATE and ATT
-    for a cross-section, ATT alone (`true_att_overall`) for a panel or donor
-    pool. A panel is labelled against that one number for every estimator
-    because the published benchmark coverage figures for `panel-P4` and
-    `panel-P5` were computed that way; doing the same keeps the paper's numbers
-    comparable with the study's.
+    The generation parameters live only here, and a test compares `.dataset`
+    with the one `cp_llm_eval.corpus` builds for the same case, so a parameter
+    that drifts from the corpus's fails rather than silently relabelling.
     """
     if case_id in UNLABELLED:
         raise KeyError(f"{case_id}: {UNLABELLED[case_id]}")
@@ -101,6 +98,24 @@ def case_truth(case_id: str) -> dict[str, float]:
     if case_id == "awkward-single":
         return _cross("D", 1.0, CROSS_SECTION_N_UNITS)
     raise KeyError(f"{case_id}: not a case this module knows how to regenerate")
+
+
+def case_truth(case_id: str) -> dict[str, float]:
+    """The true quantity per estimand for the population `case_id` came from.
+
+    Same generator and parameters `cp_llm_eval.corpus` fitted, and the same
+    shape and construction as `cp_evaluation.resolve.resolve_cell`: ATE and ATT
+    for a cross-section, ATT alone (`true_att_overall`) for a panel or donor
+    pool. A panel is labelled against that one number for every estimator
+    because the published benchmark coverage figures for `panel-P4` and
+    `panel-P5` were computed that way; doing the same keeps the paper's numbers
+    comparable with the study's.
+    """
+    simulated = _simulate(case_id)
+    if isinstance(simulated, SimulatedPanel):
+        return {"ATT": float(simulated.truth.true_att_overall)}
+    # The oracle readers, as `resolve_cell` does, not the declared fields.
+    return {"ATE": oracle_ate(simulated), "ATT": oracle_att(simulated)}
 
 
 @dataclass(frozen=True)
@@ -164,6 +179,13 @@ class FitLabel:
     sign_reversed: bool
 
 
+def _number(entry: CorpusEntry, prefix: str, name: str) -> float:
+    fact = entry.facts.get(f"{prefix}.{name}")
+    if fact is None:
+        raise ValueError(f"{entry.case_id}: {prefix}.{name} is absent from the fact table")
+    return float(fact.value)
+
+
 def label_entry(entry: CorpusEntry) -> tuple[FitLabel, ...]:
     """Label every estimate in `entry`'s fact table; `KeyError` if it has no oracle."""
     truth = case_truth(entry.case_id)
@@ -174,16 +196,14 @@ def label_entry(entry: CorpusEntry) -> tuple[FitLabel, ...]:
         method = str(fact.value)
         prefix = f"est.{method}"
         estimand_fact = entry.facts.get(f"{prefix}.estimand")
-        numbers = {f: entry.facts.get(f"{prefix}.{f}") for f in ("point", "ci_lower", "ci_upper")}
-        missing = [f for f, v in numbers.items() if v is None]
-        if estimand_fact is None or missing:
-            raise ValueError(f"{entry.case_id}: {method} lacks {['estimand', *missing]}")
+        if estimand_fact is None:
+            raise ValueError(f"{entry.case_id}: {prefix}.estimand is absent from the fact table")
         estimand = str(estimand_fact.value)
         excludes_fact = entry.facts.get(f"{prefix}.interval_excludes_zero")
         verdict = label(
-            point=float(numbers["point"].value),  # type: ignore[union-attr]
-            ci_lower=float(numbers["ci_lower"].value),  # type: ignore[union-attr]
-            ci_upper=float(numbers["ci_upper"].value),  # type: ignore[union-attr]
+            point=_number(entry, prefix, "point"),
+            ci_lower=_number(entry, prefix, "ci_lower"),
+            ci_upper=_number(entry, prefix, "ci_upper"),
             truth=matched_truth(truth, estimand),
             # Absent for a method: `label` falls back to the interval bounds.
             interval_excludes_zero=(

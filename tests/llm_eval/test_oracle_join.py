@@ -195,3 +195,26 @@ def test_label_entry_reads_interval_excludes_zero_from_the_fact_table():
 def test_an_absent_estimand_is_named_in_the_error():
     with pytest.raises(KeyError, match="'ATE'"):
         matched_truth({"ATT": 1.0}, "ATE")
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "awkward-fail-divergent",  # scenario D at strength 3.0 and n_units 2000
+        "awkward-divergent",
+        "panel-P7",  # its own entry in PANEL_PROTOCOLS
+        "panel-P5",
+        "donor-*",  # sizes come from DONOR_SCENARIOS, not a default
+        "cross-D",
+    ],
+)
+def test_truth_describes_the_dataset_the_corpus_fitted(case_id, tmp_path):
+    from cp_llm_eval.corpus import default_cases
+    from cp_llm_eval.oracle_join import _simulate
+    from pandas.testing import assert_frame_equal
+
+    cases = {case.case_id: case for case in default_cases()}
+    if case_id == "donor-*":
+        case_id = next(c for c in cases if c.startswith("donor-"))
+    corpus_dataset = cases[case_id].make(tmp_path)
+    assert_frame_equal(_simulate(case_id).dataset.frame, corpus_dataset.frame)
