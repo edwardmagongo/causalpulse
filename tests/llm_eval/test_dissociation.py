@@ -134,3 +134,41 @@ def test_two_reversed_fits_in_one_narrative_count_once():
     )
     assert result.sign_reversed == 1
     assert result.cases == ("panel-P4",)
+
+
+def test_a_refused_record_is_counted_but_not_placed_in_the_two_by_two():
+    from cp_llm_eval.dissociation import dissociation
+
+    records = [{"key": {"case_id": "cross-D"}, "outcome": "refused"}]
+    result = dissociation(
+        records=records,
+        invalid_by_fit={("cross-D", "difference_in_means"): True},
+        methods={"cross-D": ("difference_in_means",)},
+    )
+    assert result.not_narrated == 1
+    assert result.grounded_invalid == 0
+    assert result.grounded_valid == 0
+    assert result.ungrounded_invalid == 0
+    assert result.ungrounded_valid == 0
+
+
+def test_a_refused_and_a_verified_record_do_not_interfere():
+    from cp_llm_eval.dissociation import dissociation
+
+    result = dissociation(
+        records=[
+            {"key": {"case_id": "cross-D"}, "outcome": "refused"},
+            _record("panel-P5", "verified"),
+        ],
+        invalid_by_fit={("panel-P5", "twfe"): False},
+        methods={"panel-P5": ("twfe",)},
+    )
+    assert result.not_narrated == 1
+    assert result.grounded_valid == 1
+    assert (
+        result.grounded_valid
+        + result.grounded_invalid
+        + result.ungrounded_valid
+        + result.ungrounded_invalid
+    ) == 1
+    assert result.cases == ("panel-P5",)

@@ -35,6 +35,7 @@ class Dissociation:
     ungrounded_valid: int
     ungrounded_invalid: int
     sign_reversed: int
+    not_narrated: int
     cases: tuple[str, ...]
 
 
@@ -51,22 +52,31 @@ def dissociation(
     when it is "unverified" (the control arm, which runs without a verifier). It is
     invalid when ANY fit it narrates is invalid, since it asserts all of them; the
     sign-reversal count follows the same any-fit rule, once per narrative. A case
-    with no fits in `methods` contributes to no cell, and neither does a record
-    with any other outcome, which carries no narrative to judge.
+    with no fits in `methods` contributes to no cell.
+
+    A record with any other outcome (in practice "refused") is excluded from the
+    2x2 because the verifier declined, so no narrative was produced and there is
+    nothing to judge as valid or invalid. It is still counted in `not_narrated`,
+    so the denominators add up to every stored record. The measured store holds
+    exactly one such record, in the baseline arm. A refused record is counted in
+    `not_narrated` once, whether or not its case has fits in `methods`; it is
+    never also counted in a cell.
     """
     reversed_by_fit = reversed_by_fit or {}
     grounded_valid = grounded_invalid = ungrounded_valid = ungrounded_invalid = 0
     reversals = 0
+    not_narrated = 0
     counted: set[str] = set()
     for record in records:
         key = record["key"]
         assert isinstance(key, Mapping)
         case_id = str(key["case_id"])
-        fits = [(case_id, method) for method in methods.get(case_id, ())]
-        if not fits:
-            continue
         outcome = record["outcome"]
         if outcome not in ("verified", "unverified"):
+            not_narrated += 1
+            continue
+        fits = [(case_id, method) for method in methods.get(case_id, ())]
+        if not fits:
             continue
         invalid = any(invalid_by_fit.get(fit, False) for fit in fits)
         if outcome == "verified":
@@ -88,5 +98,6 @@ def dissociation(
         ungrounded_valid=ungrounded_valid,
         ungrounded_invalid=ungrounded_invalid,
         sign_reversed=reversals,
+        not_narrated=not_narrated,
         cases=tuple(sorted(counted)),
     )
