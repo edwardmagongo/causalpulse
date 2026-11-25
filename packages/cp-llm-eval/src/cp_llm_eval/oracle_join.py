@@ -8,15 +8,15 @@ the join lives here rather than beside the estimators.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
 from cp_simulation.donor_scenarios import DONOR_SCENARIOS, build_donor_scenario
+from cp_simulation.oracle import oracle_ate, oracle_att
 from cp_simulation.panel_scenarios import PANEL_PROTOCOLS, build_panel_scenario
-from cp_simulation.panel_truth import PanelGroundTruth
 from cp_simulation.params import ScenarioParams
 from cp_simulation.scenarios import build_scenario
-from cp_simulation.truth import GroundTruth
 
 from cp_llm_eval.corpus import (
     CROSS_SECTION_N_UNITS,
@@ -25,8 +25,6 @@ from cp_llm_eval.corpus import (
     SEED,
     CorpusEntry,
 )
-
-_FIELD = {"ATT": "true_att", "ATE": "true_ate"}
 
 # Case id to why it has no oracle. A mapping, so every omission is explained.
 UNLABELLED: dict[str, str] = {
@@ -37,62 +35,56 @@ UNLABELLED: dict[str, str] = {
 }
 
 
-def matched_truth(truth: GroundTruth | PanelGroundTruth, estimand: str) -> float:
+def matched_truth(truth: Mapping[str, float], estimand: str) -> float:
     """The true quantity for `estimand`, refusing any other estimand.
 
     Comparing an ATT estimate with an ATE truth would measure the gap between
-    two different quantities and call it error, so an unmatched estimand is an
-    error rather than a fallback.
+    two different quantities and call it error, so an absent estimand is an
+    error rather than a fallback. Mirrors `cp_evaluation.resolve.truth_for`: a
+    panel's truth has an ATT and no ATE.
     """
-    if isinstance(truth, PanelGroundTruth):
-        # A panel's truth is measured as an ATT only (`true_att_overall`); it
-        # holds no ATE, so an ATE estimate of a panel has nothing to match.
-        if estimand.upper() != "ATT":
-            raise ValueError(
-                f"no simulated truth for estimand {estimand!r}; "
-                "a panel's truth is an ATT only"
-            )
-        return float(truth.true_att_overall)
-    field = _FIELD.get(estimand.upper())
-    if field is None:
-        raise ValueError(
-            f"no simulated truth for estimand {estimand!r}; "
-            f"this join matches only {sorted(_FIELD)}"
+    key = estimand.upper()
+    if key not in truth:
+        raise KeyError(
+            f"no simulated truth for estimand {estimand!r}; this case has {sorted(truth)}"
         )
-    return float(getattr(truth, field))
+    return truth[key]
 
 
-def _cross(scenario_id: str, strength: float, n_units: int) -> GroundTruth:
+def _cross(scenario_id: str, strength: float, n_units: int) -> dict[str, float]:
     params = ScenarioParams(confounding_strength=strength)
     rng = np.random.default_rng(SEED)
-    return build_scenario(scenario_id, params).generate(n_units, rng).truth
+    simulated = build_scenario(scenario_id, params).generate(n_units, rng)
+    # The oracle readers, as `resolve_cell` does, not the declared fields.
+    return {"ATE": oracle_ate(simulated), "ATT": oracle_att(simulated)}
 
 
-def _panel(scenario_id: str) -> PanelGroundTruth:
+def _panel(scenario_id: str) -> dict[str, float]:
     n_units, n_periods = PANEL_PROTOCOLS.get(scenario_id, (PANEL_N_UNITS, PANEL_N_PERIODS))
-    return (
-        build_panel_scenario(scenario_id)
-        .generate(n_units=n_units, n_periods=n_periods, rng=np.random.default_rng(SEED))
-        .truth
+    panel = build_panel_scenario(scenario_id).generate(
+        n_units=n_units, n_periods=n_periods, rng=np.random.default_rng(SEED)
     )
+    return {"ATT": float(panel.truth.true_att_overall)}
 
 
-def _donor(scenario_id: str) -> PanelGroundTruth:
+def _donor(scenario_id: str) -> dict[str, float]:
     spec = DONOR_SCENARIOS[scenario_id]
-    return (
-        build_donor_scenario(scenario_id)
-        .generate(
-            n_units=spec.n_units, n_periods=spec.n_periods, rng=np.random.default_rng(SEED)
-        )
-        .truth
+    panel = build_donor_scenario(scenario_id).generate(
+        n_units=spec.n_units, n_periods=spec.n_periods, rng=np.random.default_rng(SEED)
     )
+    return {"ATT": float(panel.truth.true_att_overall)}
 
 
-def case_truth(case_id: str) -> GroundTruth | PanelGroundTruth:
-    """The ground truth of the population `case_id` was generated from.
+def case_truth(case_id: str) -> dict[str, float]:
+    """The true quantity per estimand for the population `case_id` came from.
 
-    Same generator and parameters `cp_llm_eval.corpus` fitted, keeping
-    `.truth` where it kept `.dataset`.
+    Same generator and parameters `cp_llm_eval.corpus` fitted, and the same
+    shape and construction as `cp_evaluation.resolve.resolve_cell`: ATE and ATT
+    for a cross-section, ATT alone (`true_att_overall`) for a panel or donor
+    pool. A panel is labelled against that one number for every estimator
+    because the published benchmark coverage figures for `panel-P4` and
+    `panel-P5` were computed that way; doing the same keeps the paper's numbers
+    comparable with the study's.
     """
     if case_id in UNLABELLED:
         raise KeyError(f"{case_id}: {UNLABELLED[case_id]}")
@@ -123,22 +115,37 @@ class Verdict:
     sign_reversed: bool
 
 
-def label(*, point: float, ci_lower: float, ci_upper: float, truth: float) -> Verdict:
+def label(
+    *,
+    point: float,
+    ci_lower: float,
+    ci_upper: float,
+    truth: float,
+    interval_excludes_zero: bool | None = None,
+) -> Verdict:
     """Judge one interval against one true value.
 
     The interval is closed: an interval that ends exactly at the truth covers
     it. A sign reversal is recorded apart from coverage because it is the
     failure a reader can least afford, and a fit can miss the truth without
-    pointing the wrong way.
+    pointing the wrong way. It needs the fit to assert a direction (interval
+    excludes zero), the point to sit opposite the truth, and a non-zero truth;
+    a small point of the wrong sign inside an interval covering zero is noise.
+
+    `interval_excludes_zero` is the narrative's own fact when the table has one,
+    so the label agrees with what the narrative was told. When it is None the
+    interval bounds are compared directly, which is the same test.
     """
     covered = ci_lower <= truth <= ci_upper
+    if interval_excludes_zero is None:
+        interval_excludes_zero = ci_lower > 0.0 or ci_upper < 0.0
     return Verdict(
         point=point,
         ci_lower=ci_lower,
         ci_upper=ci_upper,
         truth=truth,
         invalid=not covered,
-        sign_reversed=bool(point * truth < 0.0),
+        sign_reversed=bool(interval_excludes_zero and truth != 0.0 and point * truth < 0.0),
     )
 
 
@@ -172,11 +179,16 @@ def label_entry(entry: CorpusEntry) -> tuple[FitLabel, ...]:
         if estimand_fact is None or missing:
             raise ValueError(f"{entry.case_id}: {method} lacks {['estimand', *missing]}")
         estimand = str(estimand_fact.value)
+        excludes_fact = entry.facts.get(f"{prefix}.interval_excludes_zero")
         verdict = label(
             point=float(numbers["point"].value),  # type: ignore[union-attr]
             ci_lower=float(numbers["ci_lower"].value),  # type: ignore[union-attr]
             ci_upper=float(numbers["ci_upper"].value),  # type: ignore[union-attr]
             truth=matched_truth(truth, estimand),
+            # Absent for a method: `label` falls back to the interval bounds.
+            interval_excludes_zero=(
+                None if excludes_fact is None else str(excludes_fact.value) == "excludes zero"
+            ),
         )
         labels.append(
             FitLabel(

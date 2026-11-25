@@ -1,19 +1,9 @@
-import numpy as np
 import pytest
 from cp_llm_eval.oracle_join import matched_truth
-from cp_simulation.truth import GroundTruth
 
 
-def _truth() -> GroundTruth:
-    return GroundTruth(
-        true_ate=0.5,
-        true_att=0.8,
-        true_cate=np.zeros(3),
-        true_propensity=np.full(3, 0.5),
-        true_confounders=("x1",),
-        scenario_id="D",
-        config_hash="0" * 16,
-    )
+def _truth() -> dict[str, float]:
+    return {"ATE": 0.5, "ATT": 0.8}
 
 
 def test_matched_truth_reads_the_estimand_it_is_given():
@@ -22,7 +12,7 @@ def test_matched_truth_reads_the_estimand_it_is_given():
 
 
 def test_matched_truth_refuses_an_estimand_it_cannot_match():
-    with pytest.raises(ValueError, match="CATE"):
+    with pytest.raises(KeyError, match="CATE"):
         matched_truth(_truth(), "CATE")
 
 
@@ -31,8 +21,8 @@ def test_truth_regenerates_identically_for_the_same_case():
 
     first = case_truth("panel-P5")
     second = case_truth("panel-P5")
-    assert first.true_att_overall == second.true_att_overall  # type: ignore[union-attr]
-    assert first.scenario_id == second.scenario_id
+    assert first == second
+    assert set(first) == {"ATT"}
 
 
 def test_a_case_without_an_oracle_is_named_not_guessed():
@@ -108,9 +98,16 @@ def test_a_panels_truth_is_an_att_and_refuses_an_ate():
     from cp_llm_eval.oracle_join import case_truth
 
     truth = case_truth("panel-P5")
-    assert matched_truth(truth, "ATT") == truth.true_att_overall  # type: ignore[union-attr]
-    with pytest.raises(ValueError, match="ATE"):
+    assert set(truth) == {"ATT"}
+    assert matched_truth(truth, "ATT") == truth["ATT"]
+    with pytest.raises(KeyError, match="ATE"):
         matched_truth(truth, "ATE")
+
+
+def test_a_cross_sections_truth_carries_both_estimands():
+    from cp_llm_eval.oracle_join import case_truth
+
+    assert set(case_truth("cross-D")) == {"ATE", "ATT"}
 
 
 def test_every_oracle_case_regenerates_a_truth_and_the_rest_are_named():
@@ -122,4 +119,79 @@ def test_every_oracle_case_regenerates_a_truth_and_the_rest_are_named():
             with pytest.raises(KeyError):
                 case_truth(case.case_id)
         else:
-            assert case_truth(case.case_id).scenario_id
+            assert case_truth(case.case_id)
+
+
+def test_noise_around_a_near_zero_truth_is_not_a_reversal():
+    from cp_llm_eval.oracle_join import label
+
+    # Shaped like cross-F: point -0.01 against truth 0.04, interval covers both
+    # zero and the truth. The fit asserts no direction, so nothing is reversed.
+    fit = label(point=-0.01, ci_lower=-0.1, ci_upper=0.1, truth=0.04)
+    assert fit.invalid is False
+    assert fit.sign_reversed is False
+
+
+def test_a_confident_wrong_direction_is_a_reversal():
+    from cp_llm_eval.oracle_join import label
+
+    # Shaped like panel-P4's twfe.
+    fit = label(point=-1.06, ci_lower=-1.5, ci_upper=-0.6, truth=1.0)
+    assert fit.invalid is True
+    assert fit.sign_reversed is True
+
+
+def test_a_zero_truth_is_never_a_reversal():
+    from cp_llm_eval.oracle_join import label
+
+    assert label(point=-2.0, ci_lower=-3.0, ci_upper=-1.0, truth=0.0).sign_reversed is False
+    assert label(point=2.0, ci_lower=1.0, ci_upper=3.0, truth=0.0).sign_reversed is False
+
+
+def test_the_narratives_own_fact_decides_whether_a_direction_was_claimed():
+    from cp_llm_eval.oracle_join import label
+
+    # Bounds say the interval excludes zero, the fact the narrative saw says it
+    # does not: the label follows the fact.
+    told = label(
+        point=-1.0,
+        ci_lower=-1.5,
+        ci_upper=-0.5,
+        truth=1.0,
+        interval_excludes_zero=False,
+    )
+    assert told.sign_reversed is False
+
+
+def test_label_entry_reads_interval_excludes_zero_from_the_fact_table():
+    from cp_llm.facts import Fact, FactTable
+    from cp_llm_eval.corpus import CorpusEntry
+    from cp_llm_eval.oracle_join import case_truth, label_entry
+
+    att = case_truth("panel-P5")["ATT"]
+    subject = "est.m.method"
+
+    def entry(extra: tuple[Fact, ...]) -> CorpusEntry:
+        facts = FactTable(
+            (
+                Fact(subject, "name", "m", None),
+                Fact("est.m.estimand", "label", "ATT", subject),
+                Fact("est.m.point", "number", -att, subject),
+                Fact("est.m.ci_lower", "number", -att - 0.5, subject),
+                Fact("est.m.ci_upper", "number", -att + 0.5, subject),
+                *extra,
+            )
+        )
+        return CorpusEntry("panel-P5", "panel", "scenario", "", None, (), "0" * 64, facts)
+
+    excluding = Fact("est.m.interval_excludes_zero", "label", "excludes zero", subject)
+    including = Fact("est.m.interval_excludes_zero", "label", "includes zero", subject)
+    (told_excludes,) = label_entry(entry((excluding,)))
+    (told_includes,) = label_entry(entry((including,)))
+    assert told_excludes.sign_reversed is (att != 0.0)
+    assert told_includes.sign_reversed is False
+
+
+def test_an_absent_estimand_is_named_in_the_error():
+    with pytest.raises(KeyError, match="'ATE'"):
+        matched_truth({"ATT": 1.0}, "ATE")
