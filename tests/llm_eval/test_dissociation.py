@@ -128,9 +128,13 @@ def test_two_reversed_fits_in_one_narrative_count_once():
 
     result = dissociation(
         records=[_record("panel-P4", "verified")],
-        invalid_by_fit={},
+        invalid_by_fit={("panel-P4", m): False for m in "abc"},
         methods={"panel-P4": ("a", "b", "c")},
-        reversed_by_fit={("panel-P4", "a"): True, ("panel-P4", "b"): True},
+        reversed_by_fit={
+            ("panel-P4", "a"): True,
+            ("panel-P4", "b"): True,
+            ("panel-P4", "c"): False,
+        },
     )
     assert result.sign_reversed == 1
     assert result.cases == ("panel-P4",)
@@ -171,4 +175,86 @@ def test_a_refused_and_a_verified_record_do_not_interfere():
         + result.ungrounded_valid
         + result.ungrounded_invalid
     ) == 1
+    assert result.cases == ("panel-P5",)
+
+
+def test_a_fit_without_an_invalid_label_is_refused_not_assumed_valid():
+    from cp_llm_eval.dissociation import dissociation
+
+    with pytest.raises(ValueError, match=r"panel-P5.*b.*cannot be assumed valid"):
+        dissociation(
+            records=[_record("panel-P5", "verified")],
+            invalid_by_fit={("panel-P5", "a"): False},
+            methods={"panel-P5": ("a", "b")},
+        )
+
+
+def test_a_fit_without_a_reversal_label_is_refused_when_a_mapping_is_passed():
+    from cp_llm_eval.dissociation import dissociation
+
+    with pytest.raises(ValueError, match=r"reversed_by_fit"):
+        dissociation(
+            records=[_record("panel-P5", "verified")],
+            invalid_by_fit={("panel-P5", "a"): False, ("panel-P5", "b"): False},
+            methods={"panel-P5": ("a", "b")},
+            reversed_by_fit={("panel-P5", "a"): False},
+        )
+
+
+def test_no_reversal_mapping_means_no_reversals_and_no_error():
+    from cp_llm_eval.dissociation import dissociation
+
+    result = dissociation(
+        records=[_record("panel-P5", "verified")],
+        invalid_by_fit={("panel-P5", "a"): False},
+        methods={"panel-P5": ("a",)},
+    )
+    assert result.sign_reversed == 0
+    assert result.grounded_valid == 1
+
+
+def test_counters_accumulate_across_several_records():
+    from cp_llm_eval.dissociation import dissociation
+
+    result = dissociation(
+        records=[
+            _record("bad-1", "verified"),
+            _record("bad-2", "verified"),
+            _record("ok-1", "verified"),
+            _record("ok-2", "unverified"),
+            _record("ok-3", "unverified"),
+            _record("ok-1", "refused"),
+        ],
+        invalid_by_fit={
+            ("bad-1", "m"): True,
+            ("bad-2", "m"): True,
+            ("ok-1", "m"): False,
+            ("ok-2", "m"): False,
+            ("ok-3", "m"): False,
+        },
+        methods={c: ("m",) for c in ("bad-1", "bad-2", "ok-1", "ok-2", "ok-3")},
+        reversed_by_fit={
+            ("bad-1", "m"): True,
+            ("bad-2", "m"): True,
+            ("ok-1", "m"): False,
+            ("ok-2", "m"): False,
+            ("ok-3", "m"): False,
+        },
+    )
+    assert result.grounded_invalid == 2
+    assert result.grounded_valid == 1
+    assert result.ungrounded_valid == 2
+    assert result.ungrounded_invalid == 0
+    assert result.sign_reversed == 2
+    assert result.not_narrated == 1
+
+
+def test_cases_lists_a_case_once_however_many_records_it_has():
+    from cp_llm_eval.dissociation import dissociation
+
+    result = dissociation(
+        records=[_record("panel-P5", "verified"), _record("panel-P5", "unverified")],
+        invalid_by_fit={("panel-P5", "a"): False},
+        methods={"panel-P5": ("a",)},
+    )
     assert result.cases == ("panel-P5",)

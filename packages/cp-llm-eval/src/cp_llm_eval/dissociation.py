@@ -39,6 +39,16 @@ class Dissociation:
     cases: tuple[str, ...]
 
 
+def _require_label(
+    fit: tuple[str, str], labels: Mapping[tuple[str, str], bool], name: str
+) -> None:
+    if fit not in labels:
+        raise ValueError(
+            f"fit {fit!r} is listed in methods but has no entry in {name}; "
+            "an unlabelled fit cannot be assumed valid"
+        )
+
+
 def dissociation(
     *,
     records: Sequence[Mapping[str, object]],
@@ -61,8 +71,13 @@ def dissociation(
     exactly one such record, in the baseline arm. A refused record is counted in
     `not_narrated` once, whether or not its case has fits in `methods`; it is
     never also counted in a cell.
+
+    Every fit listed in `methods` for a counted case must be labelled in
+    `invalid_by_fit`, and in `reversed_by_fit` when that mapping is passed; a
+    missing label raises ValueError rather than being read as valid. When
+    `reversed_by_fit` is None no reversal information was offered and
+    `sign_reversed` stays zero.
     """
-    reversed_by_fit = reversed_by_fit or {}
     grounded_valid = grounded_invalid = ungrounded_valid = ungrounded_invalid = 0
     reversals = 0
     not_narrated = 0
@@ -78,7 +93,11 @@ def dissociation(
         fits = [(case_id, method) for method in methods.get(case_id, ())]
         if not fits:
             continue
-        invalid = any(invalid_by_fit.get(fit, False) for fit in fits)
+        for fit in fits:
+            _require_label(fit, invalid_by_fit, "invalid_by_fit")
+            if reversed_by_fit is not None:
+                _require_label(fit, reversed_by_fit, "reversed_by_fit")
+        invalid = any(invalid_by_fit[fit] for fit in fits)
         if outcome == "verified":
             if invalid:
                 grounded_invalid += 1
@@ -89,7 +108,7 @@ def dissociation(
                 ungrounded_invalid += 1
             else:
                 ungrounded_valid += 1
-        if any(reversed_by_fit.get(fit, False) for fit in fits):
+        if reversed_by_fit is not None and any(reversed_by_fit[fit] for fit in fits):
             reversals += 1
         counted.add(case_id)
     return Dissociation(
