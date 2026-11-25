@@ -42,43 +42,89 @@ def test_label_margin_is_the_distance_to_the_nearer_end():
     assert label_margin(truth=3.0, ci_lower=0.0, ci_upper=2.0) == pytest.approx(1.0)
 
 
-def test_labels_survive_is_false_below_the_required_margin():
+def test_display_bound_is_half_the_last_printed_digit():
+    from cp_llm_eval.divergence import display_bound
+
+    assert display_bound(0.157) == pytest.approx(5e-5)
+    assert display_bound(2.64) == pytest.approx(5e-4)
+    assert display_bound(26.4) == pytest.approx(5e-3)
+    assert display_bound(-26.4) == pytest.approx(5e-3)
+
+
+@pytest.mark.parametrize("bad", [0.0, float("inf"), float("nan")])
+def test_display_bound_raises_on_zero_and_non_finite(bad):
+    from cp_llm_eval.divergence import display_bound
+
+    with pytest.raises(ValueError, match="no display bound"):
+        display_bound(bad)
+
+
+def test_display_digits_match_the_renderer():
+    from cp_llm.render import _significant
+    from cp_llm_eval.divergence import display_bound
+
+    # The bound is half a unit in the last place the renderer prints.
+    assert _significant(0.1574999, 4) == "0.1575"
+    assert _significant(2.6449, 4) == "2.645"
+    assert display_bound(0.1575) == pytest.approx(5e-5)
+
+
+def test_labels_survive_picks_the_smallest_factor_not_the_smallest_margin():
     from cp_llm_eval.divergence import labels_survive
 
-    r = labels_survive([(0.004, "a", "m1"), (0.002, "b", "m2")], bound=5e-4, factor=5.0)
+    # a: margin 0.001 on a value near 0.157 (bound 5e-5) -> factor 20
+    # b: margin 0.002 on a value near 2.64  (bound 5e-4) -> factor 4
+    # The smaller margin (a) is the safer fit; b is the one nearer flipping.
+    r = labels_survive(
+        [(0.001, 0.157, "a", "m1"), (0.002, 2.64, "b", "m2")], factor=5.0
+    )
+    assert r.where == ("b", "m2")
+    assert r.smallest_factor == pytest.approx(4.0)
+    assert r.margin == pytest.approx(0.002)
+    assert r.bound == pytest.approx(5e-4)
     assert r.holds is False
-    assert r.smallest == pytest.approx(0.002)
-    assert r.where == ("b", "m2")
-    assert r.bound == 5e-4
-    assert r.factor_achieved == pytest.approx(4.0)
 
 
-def test_labels_survive_is_true_above_the_required_margin():
+def test_labels_survive_holds_flips_at_the_required_factor():
     from cp_llm_eval.divergence import labels_survive
 
-    r = labels_survive([(0.01, "a", "m1"), (0.005, "b", "m2")], bound=5e-4, factor=5.0)
-    assert r.holds is True
-    assert r.where == ("b", "m2")
-    assert r.factor_achieved == pytest.approx(10.0)
+    # bound for 2.64 is 5e-4, so margin 0.0025 is factor 5.
+    below = labels_survive([(0.0025 * 0.99, 2.64, "a", "m")], factor=5.0)
+    above = labels_survive([(0.0025 * 1.01, 2.64, "a", "m")], factor=5.0)
+    assert below.holds is False
+    assert above.holds is True
+    assert above.required_factor == 5.0
 
 
 def test_labels_survive_raises_on_empty_input():
     from cp_llm_eval.divergence import labels_survive
 
     with pytest.raises(ValueError, match="no margins"):
-        labels_survive([], bound=5e-4)
+        labels_survive([])
 
 
-def test_the_measured_cross_g_margin_is_4_96_times_the_bound_not_5():
+@pytest.mark.parametrize("bad", [0.0, -1.0])
+def test_labels_survive_raises_on_a_non_positive_factor(bad):
     from cp_llm_eval.divergence import labels_survive
 
-    # cross-G / causal_forest: the smallest margin measured across the corpus.
-    # 0.00248 / 5e-4 = 4.96, which is just UNDER a factor of 5; the brief
-    # for this task said "holds at factor 5", and the arithmetic says it does not.
-    measured = [(0.00248, "cross-G", "causal_forest")]
-    at_five = labels_survive(measured, bound=5e-4, factor=5.0)
-    assert at_five.holds is False
-    assert at_five.factor_achieved == pytest.approx(4.96)
-    assert at_five.where == ("cross-G", "causal_forest")
-    assert labels_survive(measured, bound=5e-4, factor=4.0).holds is True
-    assert labels_survive(measured, bound=5e-4, factor=10.0).holds is False
+    with pytest.raises(ValueError, match="factor must be positive"):
+        labels_survive([(0.1, 1.0, "a", "m")], factor=bad)
+
+
+def test_cross_g_causal_forest_is_about_50_times_its_own_bound():
+    from cp_llm_eval.divergence import labels_survive
+
+    # cross-G / causal_forest: margin 0.00248. At an end near 0.157 the display
+    # bound is 5e-5 (not the 5e-4 of a panel value near 2.64): factor 49.6. The
+    # corpus's actual end is 0.0475 (bound 5e-6, factor 496), asserted below.
+    measured = [(0.00248, 0.157, "cross-G", "causal_forest")]
+    r = labels_survive(measured, factor=10.0)
+    assert r.where == ("cross-G", "causal_forest")
+    assert r.bound == pytest.approx(5e-5)
+    assert r.smallest_factor == pytest.approx(49.6)
+    assert r.holds is True
+    assert labels_survive(measured, factor=40.0).holds is True
+    assert labels_survive(measured, factor=100.0).holds is False
+    actual = labels_survive([(0.002481872, 0.04751812771, "cross-G", "causal_forest")])
+    assert actual.bound == pytest.approx(5e-6)
+    assert actual.smallest_factor == pytest.approx(496.4, rel=1e-3)
