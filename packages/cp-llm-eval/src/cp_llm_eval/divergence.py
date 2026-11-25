@@ -82,6 +82,9 @@ def display_bound(value: float) -> float:
     """
     if not math.isfinite(value) or value == 0.0:
         raise ValueError(f"no display bound for {value!r}: need a finite, non-zero value")
+    # Just below a decade (9.99996) the renderer rounds up to "10", one digit wider
+    # than this bound assumes: the bound is then tighter than the printed precision,
+    # which errs on the safe side.
     return 0.5 * 10.0 ** (math.floor(math.log10(abs(value))) - (_DISPLAY_DIGITS - 1))
 
 
@@ -98,7 +101,7 @@ class Robustness:
 
 
 def labels_survive(
-    margins: Sequence[tuple[float, float, str, str]], *, factor: float = 5.0
+    margins: Sequence[tuple[float, float, str, str]], *, factor: float
 ) -> Robustness:
     """Find the fit with the smallest `margin / display_bound(value)`.
 

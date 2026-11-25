@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -59,14 +60,45 @@ def test_display_bound_raises_on_zero_and_non_finite(bad):
         display_bound(bad)
 
 
-def test_display_digits_match_the_renderer():
-    from cp_llm.render import _significant
-    from cp_llm_eval.divergence import display_bound
+def _printed_digits(text):
+    """Significant digits in a rendered positional number."""
+    return len(text.lstrip("-").replace(".", "").lstrip("0"))
 
-    # The bound is half a unit in the last place the renderer prints.
-    assert _significant(0.1574999, 4) == "0.1575"
-    assert _significant(2.6449, 4) == "2.645"
-    assert display_bound(0.1575) == pytest.approx(5e-5)
+
+def _rendered(value):
+    from cp_llm.facts import Fact
+    from cp_llm.render import format_fact
+
+    return format_fact(Fact("est.aipw.ci_lower", "number", value, None))
+
+
+def test_display_digits_pinned_to_what_the_renderer_prints():
+    # Four significant figures: distinguishable from three (0.123) and five (0.12346).
+    assert _rendered(0.123456789) == "0.1235"
+    assert _rendered(1234.56789) == "1235"
+
+
+@pytest.mark.parametrize("value", [0.123456789, 0.0012345678, 12.3456789, 1234.56789, -26.4378])
+def test_display_digits_equal_what_the_renderer_prints(value):
+    from cp_llm_eval.divergence import _DISPLAY_DIGITS, display_bound
+
+    assert _printed_digits(_rendered(value)) == _DISPLAY_DIGITS
+    # And the bound is half a unit in that last printed place.
+    rendered = float(_rendered(value))
+    assert display_bound(value) == pytest.approx(
+        0.5 * 10 ** (math.floor(math.log10(abs(rendered))) - (_DISPLAY_DIGITS - 1))
+    )
+
+
+def test_a_case_with_matching_and_mismatching_records_is_mismatched():
+    from cp_llm_eval.divergence import divergence
+
+    result = divergence(
+        [_entry("a", "1" * 64)], [_record("a", "1" * 64), _record("a", "9" * 64)]
+    )
+    assert result.mismatched == ("a",)
+    assert result.matched == ()
+    assert result.n_records == 2
 
 
 def test_labels_survive_picks_the_smallest_factor_not_the_smallest_margin():
@@ -100,7 +132,7 @@ def test_labels_survive_raises_on_empty_input():
     from cp_llm_eval.divergence import labels_survive
 
     with pytest.raises(ValueError, match="no margins"):
-        labels_survive([])
+        labels_survive([], factor=5.0)
 
 
 @pytest.mark.parametrize("bad", [0.0, -1.0])
@@ -125,6 +157,8 @@ def test_cross_g_causal_forest_is_about_50_times_its_own_bound():
     assert r.holds is True
     assert labels_survive(measured, factor=40.0).holds is True
     assert labels_survive(measured, factor=100.0).holds is False
-    actual = labels_survive([(0.002481872, 0.04751812771, "cross-G", "causal_forest")])
+    actual = labels_survive(
+        [(0.002481872, 0.04751812771, "cross-G", "causal_forest")], factor=10.0
+    )
     assert actual.bound == pytest.approx(5e-6)
     assert actual.smallest_factor == pytest.approx(496.4, rel=1e-3)
