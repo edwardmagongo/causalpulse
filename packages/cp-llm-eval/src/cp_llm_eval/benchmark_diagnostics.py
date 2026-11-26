@@ -408,6 +408,9 @@ def row_key(scenario: object, n_units: object, n_periods: object, seed: object) 
     return (str(scenario), _size(n_units), _size(n_periods), _size(seed))
 
 
+FITTED = "fitted"
+
+
 def join(
     rows: pd.DataFrame, diagnostics: Mapping[DiagnosticKey, Mapping[str, Mapping[str, str]]]
 ) -> pd.DataFrame:
@@ -415,15 +418,28 @@ def join(
 
     The row's own `method` picks the estimator's reading, so a fit is judged on the check its
     own pipeline emits. An estimator that emits no panel check (`NO_PANEL_CHECKS`) is `ABSENT`
-    throughout. A fit whose cell has no recomputed diagnostics, or whose method is in neither
+    throughout.
+
+    Only a `fitted` row carries readings. The store keeps a row for every estimator on every
+    cell, most of them `ineligible` or `refused` (study-60: 4,000 `did_2x2`, 4,050
+    `synthetic_control`, 3,700 `event_study`, 3,500 `hierarchical_did` rows that never ran), and
+    the readings are computed for every estimator on every panel regardless. A row whose fit did
+    not happen would have produced no fact table and no check in the deployed pipeline, so it
+    gets `ABSENT` throughout rather than a status a rule could learn from. This is chosen over
+    raising because the store's natural frame holds all statuses; the cost is that `ABSENT`
+    here also means "no fit", so a rule should still filter to `status == "fitted"` for its
+    training rows. A fit whose cell has no recomputed diagnostics, or whose method is in neither
     table, is an error, never a blank: a silently missing column would read as "the check did
-    not fire".
+    not fire". The cell requirement applies to fitted rows only.
     """
+    if "status" not in rows.columns:
+        raise KeyError("join needs the store's `status` column to tell fitted rows from the rest")
     keys = [
         row_key(r.scenario, r.n_units, r.n_periods, r.seed)
         for r in rows.itertuples(index=False)
     ]
-    missing = sorted({k for k in keys if k not in diagnostics})
+    fitted = [str(s) == FITTED for s in rows["status"]]
+    missing = sorted({k for k, f in zip(keys, fitted, strict=True) if f and k not in diagnostics})
     if missing:
         raise KeyError(
             f"{len(missing)} cell(s) have no recomputed diagnostics, first {missing[0]}"
@@ -435,12 +451,10 @@ def join(
     extra = pd.DataFrame(
         [
             {
-                name: (
-                    diagnostics[k][m][name] if m in ESTIMATOR_CHECKS else ABSENT
-                )
+                name: (diagnostics[k][m][name] if ok and m in ESTIMATOR_CHECKS else ABSENT)
                 for name in IN_SCOPE
             }
-            for k, m in zip(keys, methods, strict=True)
+            for k, m, ok in zip(keys, methods, fitted, strict=True)
         ],
         index=rows.index,
     )

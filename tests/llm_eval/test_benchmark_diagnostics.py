@@ -211,7 +211,10 @@ def test_regeneration_reproduces_the_stored_study_rows(run, scenario, size, seed
 
     runs = _runs_dir()
     if runs is None:
-        pytest.skip("the study's stored runs are not on this machine")
+        pytest.skip(
+            "no benchmarks/runs/study-60/manifest.json under $CP_BENCHMARK_RUNS, "
+            f"{Path.cwd() / 'benchmarks' / 'runs'} or the git common dir's benchmarks/runs"
+        )
     frame = RunStore.open(runs / run).read_frame(partial=True)
     rows = frame[
         (frame.scenario == scenario)
@@ -280,6 +283,7 @@ def test_join_keeps_one_row_per_fit_and_adds_one_column_per_check():
             "n_periods": [7, 7, 7],
             "seed": [0, 0, 1],
             "method": ["twfe", "did_2x2", "twfe"],
+            "status": ["fitted"] * 3,
         }
     )
     diagnostics = {
@@ -297,7 +301,14 @@ def test_join_refuses_a_fit_with_no_recomputed_diagnostics():
     from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, join
 
     rows = pd.DataFrame(
-        {"scenario": ["P1"], "n_units": [60], "n_periods": [7], "seed": [9], "method": ["twfe"]}
+        {
+            "scenario": ["P1"],
+            "n_units": [60],
+            "n_periods": [7],
+            "seed": [9],
+            "method": ["twfe"],
+            "status": ["fitted"],
+        }
     )
     with pytest.raises(KeyError, match="no recomputed diagnostics, first \\('P1'"):
         join(rows, {("P1", 60, 7, 0): {"twfe": dict.fromkeys(IN_SCOPE, "PASS")}})
@@ -381,7 +392,10 @@ def test_the_estimator_check_table_is_what_the_built_corpus_carries():
 
     corpus = _corpus_dir()
     if corpus is None:
-        pytest.skip("the built corpus is not on this machine")
+        pytest.skip(
+            "no corpus.json under $CP_GBW_CORPUS or "
+            f"{Path(__file__).resolve().parents[2] / '.claude' / 'grounded-but-wrong' / 'corpus'}"
+        )
     carried: dict[str, set[str]] = {}
     for facts in corpus.glob("*/facts.json"):
         for fact in json.loads(facts.read_text())["facts"]:
@@ -441,6 +455,7 @@ def test_join_reads_the_row_s_own_estimator():
             "n_periods": [7] * 4,
             "seed": [0] * 4,
             "method": ["twfe", "event_study", "hierarchical_did", "callaway_santanna"],
+            "status": ["fitted"] * 4,
         }
     )
     by_estimator = {
@@ -495,7 +510,93 @@ def test_join_matches_a_cross_section_whose_n_periods_is_nan_in_the_store():
             "n_periods": [np.nan],  # the real store: float64 NaN for a cross-section
             "seed": [1],
             "method": ["ipw"],
+            "status": ["fitted"],
         }
     )
     joined = join(rows, {("D", 50, 0, 1): {}})  # ipw emits none of the panel checks
     assert list(joined["parallel_trends"]) == ["ABSENT"]
+
+
+def test_join_hands_no_reading_to_a_fit_that_never_ran():
+    from cp_llm_eval.benchmark_diagnostics import ABSENT, IN_SCOPE, join
+
+    rows = pd.DataFrame(
+        {
+            "scenario": ["P1"] * 3,
+            "n_units": [60] * 3,
+            "n_periods": [7] * 3,
+            "seed": [0] * 3,
+            "method": ["event_study"] * 3,
+            "status": ["fitted", "ineligible", "refused"],
+        }
+    )
+    joined = join(rows, {("P1", 60, 7, 0): {"event_study": dict.fromkeys(IN_SCOPE, "FAIL")}})
+    assert list(joined["parallel_trends"]) == ["FAIL", ABSENT, ABSENT]
+    for name in IN_SCOPE:
+        assert joined.loc[1:, name].eq(ABSENT).all(), name
+    # a non-fitted row needs no diagnostics of its own cell; a fitted one still does
+    only_unfitted = rows.iloc[1:]
+    assert join(only_unfitted, {})["parallel_trends"].eq(ABSENT).all()
+    with pytest.raises(KeyError, match="no recomputed diagnostics"):
+        join(rows.iloc[:1], {})
+    with pytest.raises(KeyError, match="status"):
+        join(rows.drop(columns="status"), {})
+
+
+# P5 150 x 10, seed 1: EventStudy reads no_anticipation FAIL where HierarchicalDiD reads PASS.
+# Picked once from a scan of seeds 0-11 (they disagree on 1, 2, 4, 7, 8; 1 is the first). Any
+# seed would do while the two variants differ, and the test asserts that they still do.
+DIFFERING_SEED = 1
+
+
+def test_the_event_study_reading_is_the_real_fit_where_borrowing_a_sibling_would_be_wrong():
+    from cp_causal.estimators.event_study import EventStudy
+    from cp_core.values import EstimatorConfig
+    from cp_llm_eval.benchmark_diagnostics import dataset_for, readings_for
+
+    size = {"n_units": 150, "n_periods": 10}
+    fit = EventStudy().fit(
+        dataset_for("P5", None, DIFFERING_SEED, **size),
+        EstimatorConfig(bootstrap_reps=2, random_seed=0),
+    )
+    real = {a.name: a.status for a in fit.assumptions}["no_anticipation"]
+    readings = readings_for("P5", None, DIFFERING_SEED, **size)
+    # The rebuild must equal the real EventStudy fit ...
+    assert readings["event_study"]["no_anticipation"].status == real
+    # ... at a point where HierarchicalDiD's reading is the other answer.
+    assert readings["hierarchical_did"]["no_anticipation"].status != real, (
+        "the pinned seed no longer separates the two variants"
+    )
+
+
+@pytest.mark.parametrize(("scenario", "seed"), [("P5", 0), ("P1", 0), ("P3", 0)])
+def test_the_callaway_santanna_reading_is_what_the_real_fit_reports(scenario, seed):
+    from cp_causal.estimators.callaway_santanna import CallawaySantAnna
+    from cp_core.values import EstimatorConfig
+    from cp_llm_eval.benchmark_diagnostics import dataset_for, readings_for
+
+    size = {"n_units": 150, "n_periods": 10}
+    fit = CallawaySantAnna().fit(
+        dataset_for(scenario, None, seed, **size), EstimatorConfig(bootstrap_reps=2, random_seed=0)
+    )
+    real = {a.name: a.status for a in fit.assumptions}
+    mine = readings_for(scenario, None, seed, **size)["callaway_santanna"]["parallel_trends"]
+    assert mine.status == real["parallel_trends"]
+
+
+# A real synthetic-control fit on a donor cell takes about 0.1 s (timed S0-S5, seeds 0-3), so
+# this compares status and statistic with no sampling. S0 passes; S3/1 and S4/0 fail.
+@pytest.mark.parametrize(("scenario", "seed"), [("S0", 0), ("S3", 1), ("S4", 0)])
+def test_the_donor_contamination_reading_is_what_the_real_fit_reports(scenario, seed):
+    from cp_causal.estimators.synthetic_control import SyntheticControl
+    from cp_core.values import EstimatorConfig
+    from cp_llm_eval.benchmark_diagnostics import dataset_for, readings_for
+
+    fit = SyntheticControl().fit(
+        dataset_for(scenario, None, seed), EstimatorConfig(bootstrap_reps=2, random_seed=0)
+    )
+    real = {a.name: a for a in fit.assumptions}["donor_contamination"]
+    mine = readings_for(scenario, None, seed)["synthetic_control"]["donor_contamination"]
+    assert mine.status == real.status
+    assert mine.statistic == pytest.approx(real.statistic)
+    assert mine.threshold == pytest.approx(real.threshold)
