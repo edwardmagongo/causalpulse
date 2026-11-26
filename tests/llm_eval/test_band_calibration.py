@@ -243,3 +243,50 @@ def test_the_hull_margin_is_to_the_nearer_edge_whichever_it_is():
 
     near_low = "The treated unit's mean (0.1) lies within the donor pool's range [0.0, 3.0]."
     assert round(text_margin("convex_hull", near_low) or 0, 6) == 0.1
+
+
+def test_an_unaligned_statement_is_counted_and_recovers_nothing_but_its_neighbours():
+    from cp_llm.facts import Fact
+    from cp_llm_eval.band_calibration import narrated_agreement
+
+    # The first statement's rendering cannot come from its template, so it must
+    # be counted as unaligned and yield nothing; the second must still be recovered.
+    record = {
+        "outcome": "verified",
+        "key": {"case_id": "a"},
+        "interpretation": {
+            "narrative": {
+                "validity": ["the band is {score.aipw.band}", "{score.aipw.ceiling} caps it."]
+            },
+            "rendered": {"validity": ["something else entirely", "STRONG caps it."]},
+        },
+    }
+    tables = {
+        "a": {
+            "score.aipw.band": Fact("score.aipw.band", "label", "WEAK", None),
+            "score.aipw.ceiling": Fact("score.aipw.ceiling", "label", "STRONG", None),
+        }
+    }
+    result = narrated_agreement([record], tables)
+    assert result.unaligned == 1
+    assert ("a", "score.aipw.band") not in result.recovered
+    assert ("a", "score.aipw.ceiling") in result.recovered
+    assert result.disagreements == ()
+
+
+def test_a_statement_that_aligns_with_its_template_is_not_counted_as_unaligned():
+    from cp_llm.facts import Fact
+    from cp_llm_eval.band_calibration import narrated_agreement
+
+    record = {
+        "outcome": "verified",
+        "key": {"case_id": "a"},
+        "interpretation": {
+            "narrative": {"validity": ["the band is {score.aipw.band}"]},
+            "rendered": {"validity": ["the band is WEAK"]},
+        },
+    }
+    tables = {"a": {"score.aipw.band": Fact("score.aipw.band", "label", "WEAK", None)}}
+    result = narrated_agreement([record], tables)
+    assert result.unaligned == 0
+    assert result.recovered == (("a", "score.aipw.band"),)
