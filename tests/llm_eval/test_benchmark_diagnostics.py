@@ -132,29 +132,37 @@ def test_changing_the_generator_knobs_cannot_move_a_reading():
 
 
 def test_a_panel_scenario_yields_a_status_for_every_check():
-    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, diagnostics_for
+    from cp_llm_eval.benchmark_diagnostics import ESTIMATOR_CHECKS, IN_SCOPE, diagnostics_for
 
     result = diagnostics_for("P1", None, 0, **PANEL)
-    assert set(result) == set(IN_SCOPE)
-    assert result["absorbing_treatment"] == "PASS"
-    assert result["no_concurrent_intervention"] == "NOT_TESTABLE"
-    assert result["donor_contamination"] == "NOT_APPLICABLE"  # no single treated unit
+    assert set(result) == set(ESTIMATOR_CHECKS)
+    for by_check in result.values():
+        assert set(by_check) == set(IN_SCOPE)
+    cs = result["callaway_santanna"]
+    assert cs["absorbing_treatment"] == "PASS"
+    assert cs["no_concurrent_intervention"] == "NOT_TESTABLE"
+    # no single treated unit
+    assert result["synthetic_control"]["donor_contamination"] == "NOT_APPLICABLE"
 
 
 def test_a_violated_scenario_fails_parallel_trends_and_a_clean_one_does_not():
     from cp_llm_eval.benchmark_diagnostics import diagnostics_for
 
     p5 = [diagnostics_for("P5", None, seed, n_units=150, n_periods=10) for seed in range(3)]
-    assert [d["parallel_trends"] for d in p5] == ["FAIL"] * 3
+    assert [d["callaway_santanna"]["parallel_trends"] for d in p5] == ["FAIL"] * 3
     p1 = diagnostics_for("P1", None, 0, n_units=150, n_periods=10)
-    assert p1["parallel_trends"] == "PASS"
+    assert p1["callaway_santanna"]["parallel_trends"] == "PASS"
 
 
 def test_a_cross_section_has_no_panel_checks_to_recompute():
-    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, diagnostics_for
+    from cp_llm_eval.benchmark_diagnostics import ESTIMATOR_CHECKS, IN_SCOPE, diagnostics_for
 
     result = diagnostics_for("D", None, 0, n_units=50)
-    assert result == dict.fromkeys(IN_SCOPE, "NOT_APPLICABLE")
+    for estimator, by_check in result.items():
+        assert by_check == {
+            name: "NOT_APPLICABLE" if name in ESTIMATOR_CHECKS[estimator] else "ABSENT"
+            for name in IN_SCOPE
+        }
 
 
 def _runs_dir() -> Path | None:
@@ -238,7 +246,9 @@ def test_a_different_root_entropy_is_a_different_dataset():
 def test_the_anticipation_reading_exposes_what_decides_it():
     from cp_llm_eval.benchmark_diagnostics import readings_for
 
-    reading = readings_for("P5", None, 0, n_units=150, n_periods=10)["no_anticipation"]
+    reading = readings_for("P5", None, 0, n_units=150, n_periods=10)["hierarchical_did"][
+        "no_anticipation"
+    ]
     assert reading.p_value is not None and reading.alpha == pytest.approx(0.05)
     assert (reading.status == "FAIL") == (reading.p_value < reading.alpha)
     assert reading.statistic is not None  # the lead coefficient
@@ -247,7 +257,7 @@ def test_the_anticipation_reading_exposes_what_decides_it():
 def test_a_threshold_check_reports_its_statistic_and_threshold():
     from cp_llm_eval.benchmark_diagnostics import readings_for
 
-    reading = readings_for("P1", None, 0, **PANEL)["parallel_trends"]
+    reading = readings_for("P1", None, 0, **PANEL)["callaway_santanna"]["parallel_trends"]
     assert reading.statistic is not None and reading.threshold is not None
     assert (reading.status == "FAIL") == (reading.statistic > reading.threshold)
 
@@ -255,7 +265,7 @@ def test_a_threshold_check_reports_its_statistic_and_threshold():
 def test_the_donor_pool_scenario_runs_the_contamination_check():
     from cp_llm_eval.benchmark_diagnostics import readings_for
 
-    reading = readings_for("S0", None, 0)["donor_contamination"]
+    reading = readings_for("S0", None, 0)["synthetic_control"]["donor_contamination"]
     assert reading.status in {"PASS", "FAIL"}
     assert reading.statistic is not None and reading.threshold == pytest.approx(7.0)
 
@@ -273,13 +283,14 @@ def test_join_keeps_one_row_per_fit_and_adds_one_column_per_check():
         }
     )
     diagnostics = {
-        ("P1", 60, 7, 0): dict.fromkeys(IN_SCOPE, "PASS"),
-        ("P1", 60, 7, 1): dict.fromkeys(IN_SCOPE, "FAIL"),
+        ("P1", 60, 7, 0): {"twfe": dict.fromkeys(IN_SCOPE, "PASS")},
+        ("P1", 60, 7, 1): {"twfe": dict.fromkeys(IN_SCOPE, "FAIL")},
     }
+    rows.loc[1, "method"] = "twfe"
     joined = join(rows, diagnostics)
     assert len(joined) == 3
     assert set(IN_SCOPE) <= set(joined.columns)
-    assert list(joined["parallel_trends"]) == ["PASS", "PASS", "FAIL"]
+    assert list(joined["absorbing_treatment"]) == ["PASS", "PASS", "FAIL"]
 
 
 def test_join_refuses_a_fit_with_no_recomputed_diagnostics():
@@ -289,19 +300,161 @@ def test_join_refuses_a_fit_with_no_recomputed_diagnostics():
         {"scenario": ["P1"], "n_units": [60], "n_periods": [7], "seed": [9], "method": ["twfe"]}
     )
     with pytest.raises(KeyError, match="no recomputed diagnostics, first \\('P1'"):
-        join(rows, {("P1", 60, 7, 0): dict.fromkeys(IN_SCOPE, "PASS")})
+        join(rows, {("P1", 60, 7, 0): {"twfe": dict.fromkeys(IN_SCOPE, "PASS")}})
 
 
 def test_each_reading_names_the_estimator_variant_it_is():
-    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, VARIANTS, readings_for
+    from cp_llm_eval.benchmark_diagnostics import (
+        ABSENT,
+        ESTIMATOR_CHECKS,
+        IN_SCOPE,
+        VARIANTS,
+        readings_for,
+    )
 
-    assert set(VARIANTS) == set(IN_SCOPE)
+    assert set(VARIANTS) == set(ESTIMATOR_CHECKS)
+    for scenario, size in (("P1", PANEL), ("D", {"n_units": 50})):
+        readings = readings_for(scenario, None, 0, **size)
+        for estimator, by_check in readings.items():
+            assert {n: r.variant for n, r in by_check.items() if r.status != ABSENT} == (
+                VARIANTS[estimator]
+            )
+            assert set(by_check) == set(IN_SCOPE)
     panel = readings_for("P1", None, 0, **PANEL)
-    assert {n: r.variant for n, r in panel.items()} == VARIANTS
-    cross = readings_for("D", None, 0, n_units=50)
-    assert {n: r.variant for n, r in cross.items()} == VARIANTS
-    assert panel["parallel_trends"].variant == "callaway_santanna"
-    assert panel["no_anticipation"].variant == "hierarchical_did"
+    assert panel["callaway_santanna"]["parallel_trends"].variant == "callaway_santanna"
+    assert panel["hierarchical_did"]["parallel_trends"].variant == "hierarchical_did"
+    assert panel["event_study"]["parallel_trends"].variant == "event_study"
+    assert panel["event_study"]["no_anticipation"].variant == "event_study"
+    assert panel["hierarchical_did"]["no_anticipation"].variant == "hierarchical_did"
+
+
+def test_an_estimator_is_given_only_the_checks_its_own_pipeline_emits():
+    from cp_llm_eval.benchmark_diagnostics import ABSENT, IN_SCOPE, readings_for
+
+    panel = readings_for("P1", None, 0, **PANEL)
+    for estimator in ("twfe", "did_2x2"):
+        for check in ("parallel_trends", "no_anticipation", "donor_contamination"):
+            reading = panel[estimator][check]
+            assert reading.status == ABSENT and reading.variant is None
+            assert reading.statistic is None and reading.p_value is None
+    assert panel["callaway_santanna"]["no_anticipation"].status == ABSENT
+    assert panel["hierarchical_did"]["sufficient_pre_periods"].status == ABSENT
+    assert panel["hierarchical_did"]["no_concurrent_intervention"].status == ABSENT
+    assert panel["bsts"]["parallel_trends"].status == ABSENT
+    present = {
+        e: {n for n, r in by.items() if r.status != ABSENT} for e, by in panel.items()
+    }
+    assert present["event_study"] == set(IN_SCOPE) - {"donor_contamination"}
+
+
+def test_each_estimator_declares_its_own_minimum_of_pre_periods():
+    from cp_llm_eval.benchmark_diagnostics import readings_for
+
+    panel = readings_for("P1", None, 0, **PANEL)
+    thresholds = {
+        e: panel[e]["sufficient_pre_periods"].threshold
+        for e in ("callaway_santanna", "twfe", "did_2x2", "event_study", "synthetic_control", "bsts")  # noqa: E501
+    }
+    assert thresholds == {
+        "callaway_santanna": 1.0,
+        "twfe": 1.0,
+        "did_2x2": 1.0,
+        "event_study": 2.0,
+        "synthetic_control": 10.0,
+        "bsts": 10.0,
+    }
+
+
+def _corpus_dir() -> Path | None:
+    import os
+
+    candidates = [Path(__file__).resolve().parents[2] / ".claude" / "grounded-but-wrong" / "corpus"]
+    if os.environ.get("CP_GBW_CORPUS"):
+        candidates.insert(0, Path(os.environ["CP_GBW_CORPUS"]))
+    return next((c for c in candidates if (c / "corpus.json").exists()), None)
+
+
+def test_the_estimator_check_table_is_what_the_built_corpus_carries():
+    import json
+
+    from cp_llm_eval.benchmark_diagnostics import ESTIMATOR_CHECKS, IN_SCOPE, NO_PANEL_CHECKS
+
+    corpus = _corpus_dir()
+    if corpus is None:
+        pytest.skip("the built corpus is not on this machine")
+    carried: dict[str, set[str]] = {}
+    for facts in corpus.glob("*/facts.json"):
+        for fact in json.loads(facts.read_text())["facts"]:
+            parts = fact["id"].split(".")
+            if parts[0] == "est" and parts[2] == "method":
+                carried.setdefault(parts[1], set())
+            if parts[0] == "check" and parts[2] in IN_SCOPE:
+                carried.setdefault(parts[1], set()).add(parts[2])
+    assert set(carried) == set(ESTIMATOR_CHECKS) | NO_PANEL_CHECKS
+    for estimator, checks in carried.items():
+        assert checks == set(ESTIMATOR_CHECKS.get(estimator, ())), estimator
+
+
+@pytest.mark.parametrize(("scenario", "seed"), [("P5", 0), ("P5", 1), ("P3", 0), ("P1", 2)])
+def test_the_event_study_reading_is_what_the_real_fit_reports(scenario, seed):
+    # The rebuild skips the bootstrap, which feeds neither check; everything else is the fit's
+    # own design, OLS and clustered covariance. Held to the real estimator, not to itself.
+    from cp_causal.estimators.event_study import EventStudy
+    from cp_core.values import EstimatorConfig
+    from cp_llm_eval.benchmark_diagnostics import dataset_for, readings_for
+
+    size = {"n_units": 60, "n_periods": 7}
+
+    fit = EventStudy().fit(
+        dataset_for(scenario, None, seed, **size), EstimatorConfig(bootstrap_reps=2, random_seed=0)
+    )
+    real = {a.name: a.status for a in fit.assumptions}
+    mine = readings_for(scenario, None, seed, **size)["event_study"]
+    for check in ("parallel_trends", "no_anticipation"):
+        assert mine[check].status == real[check], check
+
+
+def test_estimators_read_their_own_statistic_not_a_siblings():
+    # On P5 (150 x 10) EventStudy's lead regression and HierarchicalDiD's placebo cells give
+    # different no_anticipation statuses on some seeds; a shared per-dataset column could not.
+    from cp_llm_eval.benchmark_diagnostics import readings_for
+
+    seen = set()
+    for seed in range(12):
+        r = readings_for("P5", None, seed, n_units=150, n_periods=10)
+        seen.add(
+            (
+                r["hierarchical_did"]["no_anticipation"].status,
+                r["event_study"]["no_anticipation"].status,
+            )
+        )
+    assert any(h != e for h, e in seen), seen
+
+
+def test_join_reads_the_row_s_own_estimator():
+    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, join
+
+    rows = pd.DataFrame(
+        {
+            "scenario": ["P1"] * 4,
+            "n_units": [60] * 4,
+            "n_periods": [7] * 4,
+            "seed": [0] * 4,
+            "method": ["twfe", "event_study", "hierarchical_did", "callaway_santanna"],
+        }
+    )
+    by_estimator = {
+        "twfe": dict.fromkeys(IN_SCOPE, "ABSENT"),
+        "event_study": dict.fromkeys(IN_SCOPE, "FAIL"),
+        "hierarchical_did": dict.fromkeys(IN_SCOPE, "PASS"),
+        "callaway_santanna": dict.fromkeys(IN_SCOPE, "NOT_TESTABLE"),
+    }
+    joined = join(rows, {("P1", 60, 7, 0): by_estimator})
+    assert list(joined["parallel_trends"]) == ["ABSENT", "FAIL", "PASS", "NOT_TESTABLE"]
+    # a method the table does not know is an error, never a blank
+    bad = rows.assign(method=["twfee"] * 4)
+    with pytest.raises(KeyError, match="no known check table"):
+        join(bad, {("P1", 60, 7, 0): by_estimator})
 
 
 def test_the_anticipation_guard_refuses_a_check_that_disagrees_with_the_recomputed_p_value(
@@ -333,7 +486,7 @@ def test_a_size_that_is_nan_or_missing_counts_as_zero():
 
 
 def test_join_matches_a_cross_section_whose_n_periods_is_nan_in_the_store():
-    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, join
+    from cp_llm_eval.benchmark_diagnostics import join
 
     rows = pd.DataFrame(
         {
@@ -344,5 +497,5 @@ def test_join_matches_a_cross_section_whose_n_periods_is_nan_in_the_store():
             "method": ["ipw"],
         }
     )
-    joined = join(rows, {("D", 50, 0, 1): dict.fromkeys(IN_SCOPE, "NOT_APPLICABLE")})
-    assert list(joined["parallel_trends"]) == ["NOT_APPLICABLE"]
+    joined = join(rows, {("D", 50, 0, 1): {}})  # ipw emits none of the panel checks
+    assert list(joined["parallel_trends"]) == ["ABSENT"]

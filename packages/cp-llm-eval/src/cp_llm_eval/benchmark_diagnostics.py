@@ -1,4 +1,4 @@
-"""Recover the diagnostics the benchmark study did not store.
+"""Recover the diagnostics the benchmark study did not store, one reading per estimator.
 
 `cp_evaluation`'s rows carry truth, the interval and the seed, but no
 assumption check at all (their `status` is fit status, not a diagnostic). The
@@ -7,41 +7,38 @@ without refitting a single estimator -- which is only affordable for the checks
 that do not need the fit, and those are also the only ones a deployable rule
 could read.
 
-Which input each check reads, since the panel pipeline feeds the same check
-from different estimators. Each reading names the variant it is in `variant`
+The reading is per (scenario, seed, **estimator**), because that is what the
+deployed system offers: the abstention rule reads the fact table at narration
+time, and a fact table carries `check.{estimator}.{check}` only for the checks
+that estimator's own pipeline emits. `ESTIMATOR_CHECKS` is that table, taken
+from the built corpus (not the pipeline source): it says, for instance, that
+TWFE and the 2x2 estimators carry no `parallel_trends` and no
+`no_anticipation`, so a reading for them is `ABSENT`, never a value borrowed
+from a sibling. Each reading names the variant it is in `variant`
 (see `VARIANTS`):
 
-* `parallel_trends` -- the **Callaway-Sant'Anna** variant: `placebo_leads` with
-  the control group it settles on (never-treated, else not-yet-treated).
-* `no_anticipation` -- the **HierarchicalDiD** variant: the nearest placebo lead
-  as `pre_treatment_leads` picks it. The check's return type does not carry the
-  p-value that decides it, so it is recomputed here from the same coefficient
-  and standard error and required to agree with the check's own status.
-* `sufficient_pre_periods` -- the declared minimum differs by estimator (DiD
-  family 1, synthetic control 10); a single-treated-unit panel is read against
-  synthetic control's, any other against the DiD family's.
+* `parallel_trends` -- three estimators, three statistics. **Callaway-Sant'Anna**:
+  `placebo_leads` with its control group (never-treated, else not-yet-treated).
+  **HierarchicalDiD**: the same joint test, always against not-yet-treated.
+  **EventStudy**: its own regression leads and unit-clustered covariance.
+* `no_anticipation` -- **HierarchicalDiD**: the nearest placebo lead as
+  `pre_treatment_leads` picks it. **EventStudy**: the nearest estimated lead of
+  its own regression. Neither check's return type carries the p-value that
+  decides it, so it is recomputed from the same coefficient and standard error
+  and required to agree with the check's own status.
+* `absorbing_treatment` -- a property of the dataset, identical for every
+  estimator that emits it.
+* `sufficient_pre_periods` -- the minimum each estimator declares (DiD family 1,
+  EventStudy 2, synthetic control and BSTS 10).
 * `donor_contamination` -- synthetic control's own placebo refits, so it exists
-  only for a panel with exactly one treated unit.
+  only for a panel with exactly one treated unit (`NOT_APPLICABLE` otherwise).
 * `no_concurrent_intervention` -- constantly `NOT_TESTABLE`: the check takes no
   data. It carries no information, so a rule over it can learn nothing.
 
-This is one reading per dataset, standing in for what is really per estimator,
-and the stand-in is not exact:
-
-* Callaway-Sant'Anna uses never-treated controls, falling back to not-yet-treated;
-  HierarchicalDiD always uses not-yet-treated. Measured near-irrelevant (never vs
-  not-yet disagreed on 1 of 300 seed-scenario pairs).
-* EventStudy derives both checks from its **own regression** leads and clustered
-  covariance, a different statistic. Measured on `study-60`'s P3 and P5 cells
-  (150 units, 7 and 10 periods, seeds 0-49, so 100 datasets per scenario), with
-  EventStudy's checks rebuilt from the same OLS and covariance its `fit` uses
-  and agreeing with eight full fits: `parallel_trends` differs in 11 of 100 on
-  P3 and 7 of 100 on P5; `no_anticipation` in 5 of 100 on P3 and 33 of 100 on
-  P5. So on P5, where the abstention rule is most sensitive (median p 0.052
-  against alpha 0.05), a third of the datasets read differently under
-  EventStudy.
-* TWFE and the 2x2 estimators emit no `parallel_trends` at all, yet every
-  scenario-seed row, whatever its method, receives this module's column.
+EventStudy's two checks are rebuilt from the same design matrix, OLS fit and
+clustered covariance its `fit` uses (bootstrap is the only part skipped, and it
+feeds neither check), because a full fit costs seconds and the grid has hundreds
+of cells. The rebuild is held to the real `EventStudy().fit` in the tests.
 
 A scenario's generator parameters are never read here: a rule keyed on them
 would be undeployable, since no real dataset reports its own confounding.
@@ -57,6 +54,8 @@ from dataclasses import asdict, dataclass, replace
 import numpy as np
 import pandas as pd
 from cp_causal._panel import PanelArrays, donor_matrix, panel_arrays
+from cp_causal._support import coefficient_se
+from cp_causal.estimators.event_study import REFERENCE_HORIZON, _event_design, _horizons
 from cp_causal.estimators.hierarchical_did import pre_treatment_leads
 from cp_causal.estimators.synthetic_control import hull_aware_placebo_runs
 from cp_causal.panel_checks import (
@@ -76,6 +75,7 @@ from cp_simulation.donor_scenarios import DONOR_SCENARIOS
 from cp_simulation.panel_scenarios import PANEL_PROTOCOLS, PANEL_SCENARIOS
 from cp_simulation.params import ScenarioParams
 from cp_simulation.scenarios import SCENARIOS
+from cp_statistics.covariance import cluster_robust_covariance, ols_fit
 from scipy import stats
 
 IN_SCOPE: tuple[str, ...] = (
@@ -88,22 +88,70 @@ IN_SCOPE: tuple[str, ...] = (
 )
 
 NOT_APPLICABLE = "NOT_APPLICABLE"
+# This estimator's pipeline does not emit the check at all (see `ESTIMATOR_CHECKS`).
+ABSENT = "ABSENT"
 
-# Which estimator's version of each check a reading is (or what it is computed from).
-VARIANTS: dict[str, str] = {
-    "parallel_trends": "callaway_santanna",
-    "no_anticipation": "hierarchical_did",
-    "absorbing_treatment": "dataset",
-    "sufficient_pre_periods": "did_family_or_synthetic_control_by_treated_units",
-    "donor_contamination": "synthetic_control",
-    "no_concurrent_intervention": "constant",
+# Which in-scope checks each estimator's fact table carries, as `check.{estimator}.{check}`
+# facts in the built corpus (every case, 26 of them, was read; see the Task 5 report).
+ESTIMATOR_CHECKS: dict[str, frozenset[str]] = {
+    "callaway_santanna": frozenset(
+        {
+            "parallel_trends",
+            "absorbing_treatment",
+            "sufficient_pre_periods",
+            "no_concurrent_intervention",
+        }
+    ),
+    "event_study": frozenset(IN_SCOPE) - {"donor_contamination"},
+    "hierarchical_did": frozenset({"parallel_trends", "no_anticipation", "absorbing_treatment"}),
+    "twfe": frozenset(
+        {"absorbing_treatment", "sufficient_pre_periods", "no_concurrent_intervention"}
+    ),
+    "did_2x2": frozenset(
+        {"absorbing_treatment", "sufficient_pre_periods", "no_concurrent_intervention"}
+    ),
+    "synthetic_control": frozenset({"donor_contamination", "sufficient_pre_periods"}),
+    "bsts": frozenset({"sufficient_pre_periods"}),
+}
+# Estimators in the corpus that emit none of the in-scope checks (cross-sectional ones).
+NO_PANEL_CHECKS: frozenset[str] = frozenset(
+    {"aipw", "causal_forest", "difference_in_means", "ipw", "lin_regression"}
+)
+
+# The minimum pre-treatment periods each estimator declares to `sufficient_pre_periods_check`.
+_MINIMUM_PRE_PERIODS: dict[str, int] = {
+    "callaway_santanna": 1,
+    "twfe": 1,
+    "did_2x2": 1,
+    "event_study": 2,
+    "synthetic_control": 10,
+    "bsts": 10,
+}
+
+# Which version of each check a reading is, per estimator that emits it. Where several
+# estimators compute a check differently the variant is that estimator's name; where they
+# share one computation it names the computation.
+VARIANTS: dict[str, dict[str, str]] = {
+    estimator: {
+        check: (
+            estimator
+            if check in ("parallel_trends", "no_anticipation")
+            else {
+                "absorbing_treatment": "dataset",
+                "sufficient_pre_periods": f"minimum_{_MINIMUM_PRE_PERIODS.get(estimator, 0)}",
+                "donor_contamination": "synthetic_control",
+                "no_concurrent_intervention": "constant",
+            }[check]
+        )
+        for check in IN_SCOPE
+        if check in checks
+    }
+    for estimator, checks in ESTIMATOR_CHECKS.items()
 }
 
 # The study's root entropy (`bench --root-entropy` defaults to 0, and the stored runs carry 0).
 STUDY_ROOT_ENTROPY = 0
 
-_DID_MINIMUM_PRE_PERIODS = 1
-_SYNTHETIC_CONTROL_MINIMUM_PRE_PERIODS = 10
 _ANTICIPATION_ALPHA: float = float(
     inspect.signature(no_anticipation_check).parameters["alpha"].default
 )
@@ -181,21 +229,20 @@ def dataset_for(
     return resolve_cell(cell, root_entropy).dataset
 
 
-def _anticipation(panel: PanelArrays) -> CheckReading:
-    leads = pre_treatment_leads(panel)
-    if leads.nearest_coefficient is None or leads.nearest_standard_error is None:
+def _anticipation_reading(
+    coefficient: float | None, error: float | None, horizon_label: str
+) -> CheckReading:
+    """`no_anticipation` from one lead's coefficient and standard error (None: nothing to test)."""
+    if coefficient is None or error is None:
         return CheckReading(
             name="no_anticipation", status="NOT_TESTABLE", alpha=_ANTICIPATION_ALPHA
         )
-    coefficient, error = leads.nearest_coefficient, leads.nearest_standard_error
     check = no_anticipation_check(
-        coefficient, error, alpha=_ANTICIPATION_ALPHA, horizon_label=leads.nearest_horizon_label
+        coefficient, error, alpha=_ANTICIPATION_ALPHA, horizon_label=horizon_label
     )
     # `AssumptionCheck` does not carry the p-value, so recompute it from the same two inputs
     # the check used and refuse to proceed if the two disagree about the status.
-    p_value = (
-        1.0 if error <= 0 else float(2 * (1 - stats.norm.cdf(abs(coefficient / error))))
-    )
+    p_value = 1.0 if error <= 0 else float(2 * (1 - stats.norm.cdf(abs(coefficient / error))))
     recomputed = "FAIL" if p_value < _ANTICIPATION_ALPHA else "PASS"
     if recomputed != check.status:
         raise AssertionError(
@@ -212,10 +259,47 @@ def _anticipation(panel: PanelArrays) -> CheckReading:
     )
 
 
-def _parallel_trends(panel: PanelArrays) -> CheckReading:
+def _callaway_santanna_parallel_trends(panel: PanelArrays) -> CheckReading:
     group = "never_treated" if panel.n_never_treated_units > 0 else "not_yet_treated"
     _, coefficients, covariance = placebo_leads(panel, group)
     return _reading(parallel_trends_check(coefficients, covariance))
+
+
+def _hierarchical_readings(panel: PanelArrays) -> dict[str, CheckReading]:
+    leads = pre_treatment_leads(panel)
+    return {
+        "parallel_trends": _reading(parallel_trends_check(leads.coefficients, leads.covariance)),
+        "no_anticipation": _anticipation_reading(
+            leads.nearest_coefficient, leads.nearest_standard_error, leads.nearest_horizon_label
+        ),
+    }
+
+
+def _event_study_readings(panel: PanelArrays) -> dict[str, CheckReading]:
+    """EventStudy's two checks from its own regression, the way its `fit` builds them."""
+    horizons = _horizons(panel)
+    design, estimated = _event_design(panel, horizons)
+    fit = ols_fit(design, panel.outcome)
+    covariance = cluster_robust_covariance(fit, panel.unit_index)
+    column_of = {int(h): 1 + i for i, h in enumerate(estimated)}
+    pre = horizons < REFERENCE_HORIZON
+    pre_columns = [column_of[int(h)] for h in horizons[pre] if int(h) in column_of]
+    lead_coefficients = np.asarray([float(fit.beta[c]) for c in pre_columns])
+    lead_covariance = covariance[np.ix_(pre_columns, pre_columns)]
+    pre_horizons = horizons[pre]
+    if pre_horizons.size:
+        nearest = int(pre_horizons.max())
+        column = column_of.get(nearest)
+        # `fit` leaves a horizon it did not estimate at coefficient 0, standard error 0.
+        coefficient = 0.0 if column is None else float(fit.beta[column])
+        error = 0.0 if column is None else float(coefficient_se(covariance, column))
+        anticipation = _anticipation_reading(coefficient, error, f"t{nearest}")
+    else:
+        anticipation = _anticipation_reading(None, None, "")
+    return {
+        "parallel_trends": _reading(parallel_trends_check(lead_coefficients, lead_covariance)),
+        "no_anticipation": anticipation,
+    }
 
 
 def _donor_contamination(panel: PanelArrays) -> CheckReading:
@@ -234,29 +318,60 @@ def readings_for(
     n_units: int | None = None,
     n_periods: int | None = None,
     root_entropy: int = STUDY_ROOT_ENTROPY,
-) -> dict[str, CheckReading]:
-    """Every in-scope check for one scenario-seed, with what decided each."""
+) -> dict[str, dict[str, CheckReading]]:
+    """Estimator to check to reading, for one scenario-seed.
+
+    Every estimator in `ESTIMATOR_CHECKS` gets every in-scope check: its own variant where its
+    pipeline emits the check, `ABSENT` (no variant, no value) where it does not. A
+    cross-sectional scenario has no time column, so each emitted check is `NOT_APPLICABLE`.
+    """
     if scenario_id in SCENARIOS:
-        # No time column, so a panel check has nothing to read. Said, not left blank.
-        return {name: replace(_not_applicable(name), variant=VARIANTS[name]) for name in IN_SCOPE}
+        return {
+            estimator: {
+                name: (
+                    replace(_not_applicable(name), variant=VARIANTS[estimator][name])
+                    if name in checks
+                    else CheckReading(name=name, status=ABSENT)
+                )
+                for name in IN_SCOPE
+            }
+            for estimator, checks in ESTIMATOR_CHECKS.items()
+        }
     dataset = dataset_for(
         scenario_id, params, seed, n_units=n_units, n_periods=n_periods, root_entropy=root_entropy
     )
     panel = panel_arrays(dataset)
-    minimum = (
-        _SYNTHETIC_CONTROL_MINIMUM_PRE_PERIODS
-        if panel.n_treated_units == 1
-        else _DID_MINIMUM_PRE_PERIODS
-    )
-    readings = [
-        _parallel_trends(panel),
-        _anticipation(panel),
-        _reading(absorbing_treatment_check(dataset)),
-        _reading(sufficient_pre_periods_check(panel, minimum=minimum)),
-        _donor_contamination(panel),
-        _reading(no_concurrent_intervention_check()),
-    ]
-    return {reading.name: replace(reading, variant=VARIANTS[reading.name]) for reading in readings}
+    hierarchical = _hierarchical_readings(panel)
+    event_study = _event_study_readings(panel)
+    absorbing = _reading(absorbing_treatment_check(dataset))
+    concurrent = _reading(no_concurrent_intervention_check())
+    donor = _donor_contamination(panel)
+    computed: dict[str, dict[str, CheckReading]] = {
+        "callaway_santanna": {"parallel_trends": _callaway_santanna_parallel_trends(panel)},
+        "hierarchical_did": hierarchical,
+        "event_study": event_study,
+        "synthetic_control": {"donor_contamination": donor},
+    }
+    out: dict[str, dict[str, CheckReading]] = {}
+    for estimator, checks in ESTIMATOR_CHECKS.items():
+        own = dict(computed.get(estimator, {}))
+        if "absorbing_treatment" in checks:
+            own["absorbing_treatment"] = absorbing
+        if "no_concurrent_intervention" in checks:
+            own["no_concurrent_intervention"] = concurrent
+        if "sufficient_pre_periods" in checks:
+            own["sufficient_pre_periods"] = _reading(
+                sufficient_pre_periods_check(panel, minimum=_MINIMUM_PRE_PERIODS[estimator])
+            )
+        out[estimator] = {
+            name: (
+                replace(own[name], variant=VARIANTS[estimator][name])
+                if name in checks
+                else CheckReading(name=name, status=ABSENT)
+            )
+            for name in IN_SCOPE
+        }
+    return out
 
 
 def diagnostics_for(
@@ -267,12 +382,15 @@ def diagnostics_for(
     n_units: int | None = None,
     n_periods: int | None = None,
     root_entropy: int = STUDY_ROOT_ENTROPY,
-) -> dict[str, str]:
-    """Check name to status for one scenario-seed."""
+) -> dict[str, dict[str, str]]:
+    """Estimator to check name to status for one scenario-seed."""
     readings = readings_for(
         scenario_id, params, seed, n_units=n_units, n_periods=n_periods, root_entropy=root_entropy
     )
-    return {name: reading.status for name, reading in readings.items()}
+    return {
+        estimator: {name: reading.status for name, reading in by_check.items()}
+        for estimator, by_check in readings.items()
+    }
 
 
 DiagnosticKey = tuple[str, int, int, int]
@@ -291,12 +409,15 @@ def row_key(scenario: object, n_units: object, n_periods: object, seed: object) 
 
 
 def join(
-    rows: pd.DataFrame, diagnostics: Mapping[DiagnosticKey, Mapping[str, str]]
+    rows: pd.DataFrame, diagnostics: Mapping[DiagnosticKey, Mapping[str, Mapping[str, str]]]
 ) -> pd.DataFrame:
-    """One row per stored fit, plus one column per in-scope check.
+    """One row per stored fit, plus one column per in-scope check, read for that row's method.
 
-    A fit whose cell has no recomputed diagnostics is an error, never a blank:
-    a silently missing column would read as "the check did not fire".
+    The row's own `method` picks the estimator's reading, so a fit is judged on the check its
+    own pipeline emits. An estimator that emits no panel check (`NO_PANEL_CHECKS`) is `ABSENT`
+    throughout. A fit whose cell has no recomputed diagnostics, or whose method is in neither
+    table, is an error, never a blank: a silently missing column would read as "the check did
+    not fire".
     """
     keys = [
         row_key(r.scenario, r.n_units, r.n_periods, r.seed)
@@ -307,7 +428,20 @@ def join(
         raise KeyError(
             f"{len(missing)} cell(s) have no recomputed diagnostics, first {missing[0]}"
         )
+    methods = [str(m) for m in rows["method"]]
+    unknown = sorted({m for m in methods if m not in ESTIMATOR_CHECKS and m not in NO_PANEL_CHECKS})
+    if unknown:
+        raise KeyError(f"method(s) with no known check table: {unknown}")
     extra = pd.DataFrame(
-        [{name: diagnostics[k][name] for name in IN_SCOPE} for k in keys], index=rows.index
+        [
+            {
+                name: (
+                    diagnostics[k][m][name] if m in ESTIMATOR_CHECKS else ABSENT
+                )
+                for name in IN_SCOPE
+            }
+            for k, m in zip(keys, methods, strict=True)
+        ],
+        index=rows.index,
     )
     return pd.concat([rows, extra], axis=1)
