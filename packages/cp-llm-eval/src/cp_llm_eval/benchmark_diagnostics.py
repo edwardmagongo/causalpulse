@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -71,12 +73,15 @@ from cp_core.dataset import CausalDataset
 from cp_core.results import AssumptionCheck
 from cp_evaluation.grid import Cell, CrossSectionCell, DonorPoolCell, LongPanelCell, PanelCell
 from cp_evaluation.resolve import resolve_cell
+from cp_evaluation.store import RunStore
 from cp_simulation.donor_scenarios import DONOR_SCENARIOS
 from cp_simulation.panel_scenarios import PANEL_PROTOCOLS, PANEL_SCENARIOS
 from cp_simulation.params import ScenarioParams
 from cp_simulation.scenarios import SCENARIOS
 from cp_statistics.covariance import cluster_robust_covariance, ols_fit
 from scipy import stats
+
+from cp_llm_eval.stats import Rate, clustered_rate
 
 IN_SCOPE: tuple[str, ...] = (
     "parallel_trends",
@@ -90,6 +95,9 @@ IN_SCOPE: tuple[str, ...] = (
 NOT_APPLICABLE = "NOT_APPLICABLE"
 # This estimator's pipeline does not emit the check at all (see `ESTIMATOR_CHECKS`).
 ABSENT = "ABSENT"
+# No fit happened for this row (`ineligible` or `refused`), so no pipeline ran and nothing was read.
+# Distinct from `ABSENT`: that one is a fitted row whose estimator never emits the check.
+NOT_FITTED = "NOT_FITTED"
 
 # Which in-scope checks each estimator's fact table carries, as `check.{estimator}.{check}`
 # facts in the built corpus (every case, 26 of them, was read; see the Task 5 report).
@@ -418,19 +426,18 @@ def join(
 
     The row's own `method` picks the estimator's reading, so a fit is judged on the check its
     own pipeline emits. An estimator that emits no panel check (`NO_PANEL_CHECKS`) is `ABSENT`
-    throughout.
+    throughout, and so is a check the fitted estimator's pipeline does not emit.
 
     Only a `fitted` row carries readings. The store keeps a row for every estimator on every
     cell, most of them `ineligible` or `refused` (study-60: 4,000 `did_2x2`, 4,050
     `synthetic_control`, 3,700 `event_study`, 3,500 `hierarchical_did` rows that never ran), and
     the readings are computed for every estimator on every panel regardless. A row whose fit did
     not happen would have produced no fact table and no check in the deployed pipeline, so it
-    gets `ABSENT` throughout rather than a status a rule could learn from. This is chosen over
-    raising because the store's natural frame holds all statuses; the cost is that `ABSENT`
-    here also means "no fit", so a rule should still filter to `status == "fitted"` for its
-    training rows. A fit whose cell has no recomputed diagnostics, or whose method is in neither
-    table, is an error, never a blank: a silently missing column would read as "the check did
-    not fire". The cell requirement applies to fitted rows only.
+    gets `NOT_FITTED` throughout, a token no fitted row can carry, so that "this estimator does
+    not emit the check" (`ABSENT`) and "nothing was fitted" cannot be conflated. A fit whose
+    cell has no recomputed diagnostics, or whose method is in neither table, is an error, never
+    a blank: a silently missing column would read as "the check did not fire". The cell
+    requirement applies to fitted rows only.
     """
     if "status" not in rows.columns:
         raise KeyError("join needs the store's `status` column to tell fitted rows from the rest")
@@ -451,7 +458,13 @@ def join(
     extra = pd.DataFrame(
         [
             {
-                name: (diagnostics[k][m][name] if ok and m in ESTIMATOR_CHECKS else ABSENT)
+                name: (
+                    NOT_FITTED
+                    if not ok
+                    else diagnostics[k][m][name]
+                    if m in ESTIMATOR_CHECKS
+                    else ABSENT
+                )
                 for name in IN_SCOPE
             }
             for k, m, ok in zip(keys, methods, fitted, strict=True)
@@ -459,3 +472,167 @@ def join(
         index=rows.index,
     )
     return pd.concat([rows, extra], axis=1)
+
+
+# --- The scenario split, fixed 2026-11-27 and not to be revisited ---------------------------
+#
+# Enumerated from the two layers (manifests and the built corpus, no stored row read):
+#   corpus (25 cases): A B C D F G H, P1-P7, S0-S5 (E is not built), plus two real datasets;
+#   benchmark (study-60 and p7-50): A B C D F G H, P1-P6, S0-S5 and P7, i.e. 20 scenarios
+#   (the CATE run's NOISY/NULL/RICH are a different estimand with none of the six checks, and
+#   no corpus case, so they derive nothing here).
+# The spec's two rules therefore fire for no scenario: every corpus scenario is in the benchmark.
+# They also do not place P3, which is in both layers and absent from the spec's intended table.
+# P3 goes to confirmation: nothing is derived from it, so the derivation half is exactly the
+# eight scenarios the spec's table and the pre-registered condition were written against.
+# A, B and D are cross-sectional and carry none of the six checks, so the derivation that can
+# read a check is P1, P2, P4, S0 and S1.
+DERIVATION: tuple[str, ...] = ("A", "B", "D", "P1", "P2", "P4", "S0", "S1")
+CONFIRMATION: tuple[str, ...] = (
+    "C", "F", "G", "H", "P3", "P5", "P6", "P7", "S2", "S3", "S4", "S5",
+)  # fmt: skip
+
+DERIVATION_RUN = "study-60"
+# The clean panel scenario on the derivation side: the false-positive floor beside every figure.
+CLEAN_SCENARIO = "P1"
+
+
+def split_of(scenario_id: str) -> str:
+    """`"derivation"` or `"confirmation"`; a scenario in neither is an error, never a default."""
+    if scenario_id in DERIVATION:
+        return "derivation"
+    if scenario_id in CONFIRMATION:
+        return "confirmation"
+    raise ValueError(f"scenario {scenario_id!r} is in neither half of the split")
+
+
+def _case_id(row: object) -> str:
+    """The dataset a fit was fitted on: estimators on one dataset share it, so it is the cluster."""
+    key = row_key(row.scenario, row.n_units, row.n_periods, row.seed)  # type: ignore[attr-defined]
+    share = row.realised_treated_share  # type: ignore[attr-defined]
+    return "|".join(map(str, (*key, share)))
+
+
+def derivation_table(
+    store_path: Path | str, *, run: str = DERIVATION_RUN, rows: pd.DataFrame | None = None
+) -> pd.DataFrame:
+    """One row per fitted derivation-scenario fit, with its readings, error and case.
+
+    Reads the stored run, drops every row outside `DERIVATION` before anything else touches it
+    (nothing downstream sees a confirmation scenario), keeps only `fitted` rows, regenerates the
+    diagnostics for the distinct cells and joins them. `error` is the target: the interval
+    missed the truth, computed from the row's own `truth`, `ci_lower` and `ci_upper`.
+    """
+    frame = rows if rows is not None else RunStore.open(Path(store_path) / run).read_frame(
+        partial=True
+    )
+    frame = frame[frame["scenario"].isin(DERIVATION)]
+    fitted = frame[frame["status"] == FITTED].reset_index(drop=True)
+    bad = fitted[["truth", "ci_lower", "ci_upper", "point"]].isna().any(axis=1)
+    if bad.any():
+        raise ValueError(f"{int(bad.sum())} fitted row(s) lack truth, a point or an interval")
+    cells = fitted.drop_duplicates(["scenario", "n_units", "n_periods", "seed"])
+    diagnostics: dict[DiagnosticKey, dict[str, dict[str, str]]] = {}
+    for r in cells.itertuples(index=False):
+        key = row_key(r.scenario, r.n_units, r.n_periods, r.seed)
+        size = {n: v for n, v in (("n_units", key[1]), ("n_periods", key[2])) if v}
+        diagnostics[key] = diagnostics_for(str(r.scenario), None, key[3], **size)
+    table = join(fitted, diagnostics)
+    table["covered"] = (table["ci_lower"] <= table["truth"]) & (table["truth"] <= table["ci_upper"])
+    table["error"] = ~table["covered"]
+    table["sign_reversed"] = (table["truth"] != 0) & (
+        np.sign(table["point"]) != np.sign(table["truth"])
+    )
+    table["case"] = [_case_id(r) for r in table.itertuples(index=False)]
+    return table
+
+
+# Statuses that mean the check said nothing about this fit.
+_NOT_READ = (ABSENT, NOT_FITTED, NOT_APPLICABLE)
+
+
+@dataclass(frozen=True)
+class Separation:
+    """One reading's flag against the error target, clustered by dataset."""
+
+    method: str
+    check: str
+    status: str
+    recall: Rate  # error fits flagged, over error fits the reading applies to
+    cost_of_safety: Rate  # covered fits flagged, over covered fits it applies to
+    fired_datasets: int  # datasets on which the reading flags at least one fit
+    flagged_error_datasets: int  # datasets where a flagged fit is also an error
+    error_datasets: int  # datasets where the reading applies and some fit is an error
+
+
+def _applicable_flag(table: pd.DataFrame, method: str, check: str, status: str) -> pd.DataFrame:
+    """The fits a reading applies to, with a `flag` column (`*` pools estimators or checks)."""
+    sub = table if method == "*" else table[table["method"] == method]
+    if check == "*any*":
+        sub = sub[(~sub[list(IN_SCOPE)].isin(_NOT_READ)).any(axis=1)]
+        flag = (sub[list(IN_SCOPE)] == status).any(axis=1)
+    else:
+        sub = sub[~sub[check].isin(_NOT_READ)]
+        flag = sub[check] == status
+    return sub.assign(flag=flag)
+
+
+def separation(
+    table: pd.DataFrame,
+    method: str,
+    check: str,
+    status: str,
+    *,
+    scenarios: Sequence[str] | None = None,
+) -> Separation | None:
+    """Recall and cost of safety of "this fit's `check` reads `status`" against `error`."""
+    sub = _applicable_flag(table, method, check, status)
+    if scenarios is not None:
+        sub = sub[sub["scenario"].isin(scenarios)]
+    if sub.empty:
+        return None
+    errors: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    safe: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for case, flag, error in zip(sub["case"], sub["flag"], sub["error"], strict=True):
+        target = errors if error else safe
+        target[case][0] += int(flag)
+        target[case][1] += 1
+    fired = {c for c, f in zip(sub["case"], sub["flag"], strict=True) if f}
+    return Separation(
+        method=method,
+        check=check,
+        status=status,
+        recall=clustered_rate([(n, d) for n, d in errors.values()]) if errors else None,  # type: ignore[arg-type]
+        cost_of_safety=clustered_rate([(n, d) for n, d in safe.values()]) if safe else None,  # type: ignore[arg-type]
+        fired_datasets=len(fired),
+        flagged_error_datasets=sum(1 for c, (n, _) in errors.items() if n > 0),
+        error_datasets=len(errors),
+    )
+
+
+def candidate_readings(table: pd.DataFrame) -> list[tuple[str, str, str]]:
+    """Every (method, check, non-PASS status) the derivation table actually shows, plus pools."""
+    found: set[tuple[str, str, str]] = set()
+    for check in IN_SCOPE:
+        for method, values in table.groupby("method")[check]:
+            for status in set(values) - set(_NOT_READ) - {"PASS"}:
+                found.add((str(method), check, str(status)))
+                found.add(("*", check, str(status)))
+    found.add(("*", "*any*", "FAIL"))
+    return sorted(found)
+
+
+def meets_give_up_condition(s: Separation) -> bool:
+    """The pre-registered bar: recall >= 50%, cost of safety <= 25%, >= 10 FAIL datasets.
+
+    Fixed in the plan before any derivation figure existed. Counting the datasets behind the
+    figure uses the stricter of "datasets the reading fires on" and "datasets where it caught an
+    error", so a reading cannot clear the bar on a handful of datasets.
+    """
+    return bool(
+        s.recall is not None
+        and s.cost_of_safety is not None
+        and s.recall.rate >= 0.5
+        and s.cost_of_safety.rate <= 0.25
+        and min(s.fired_datasets, s.flagged_error_datasets) >= 10
+    )

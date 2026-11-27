@@ -518,7 +518,7 @@ def test_join_matches_a_cross_section_whose_n_periods_is_nan_in_the_store():
 
 
 def test_join_hands_no_reading_to_a_fit_that_never_ran():
-    from cp_llm_eval.benchmark_diagnostics import ABSENT, IN_SCOPE, join
+    from cp_llm_eval.benchmark_diagnostics import ABSENT, IN_SCOPE, NOT_FITTED, join
 
     rows = pd.DataFrame(
         {
@@ -531,12 +531,17 @@ def test_join_hands_no_reading_to_a_fit_that_never_ran():
         }
     )
     joined = join(rows, {("P1", 60, 7, 0): {"event_study": dict.fromkeys(IN_SCOPE, "FAIL")}})
-    assert list(joined["parallel_trends"]) == ["FAIL", ABSENT, ABSENT]
+    assert list(joined["parallel_trends"]) == ["FAIL", NOT_FITTED, NOT_FITTED]
     for name in IN_SCOPE:
-        assert joined.loc[1:, name].eq(ABSENT).all(), name
+        assert joined.loc[1:, name].eq(NOT_FITTED).all(), name
     # a non-fitted row needs no diagnostics of its own cell; a fitted one still does
     only_unfitted = rows.iloc[1:]
-    assert join(only_unfitted, {})["parallel_trends"].eq(ABSENT).all()
+    assert join(only_unfitted, {})["parallel_trends"].eq(NOT_FITTED).all()
+    # "the estimator does not emit this check" and "nothing was fitted" are different tokens
+    assert NOT_FITTED != ABSENT
+    twfe = rows.iloc[:1].assign(method="twfe")
+    emitted = join(twfe, {("P1", 60, 7, 0): {"twfe": {**dict.fromkeys(IN_SCOPE, "ABSENT")}}})
+    assert emitted.loc[0, "parallel_trends"] == ABSENT
     with pytest.raises(KeyError, match="no recomputed diagnostics"):
         join(rows.iloc[:1], {})
     with pytest.raises(KeyError, match="status"):
@@ -600,3 +605,185 @@ def test_the_donor_contamination_reading_is_what_the_real_fit_reports(scenario, 
     assert mine.status == real.status
     assert mine.statistic == pytest.approx(real.statistic)
     assert mine.threshold == pytest.approx(real.threshold)
+
+
+# --- the split and the derivation table -----------------------------------------------------
+
+
+def test_the_split_puts_invalid_cells_on_both_sides():
+    from cp_llm_eval.benchmark_diagnostics import CONFIRMATION, DERIVATION
+
+    assert "P4" in DERIVATION  # twfe, a sign reversal
+    assert "D" in DERIVATION  # difference_in_means covers 6%
+    assert "P5" in CONFIRMATION  # four estimators, 0 of 100
+    assert "S2" in CONFIRMATION  # hierarchical_did, bias 3.75
+    assert "G" in CONFIRMATION  # difference_in_means covers 2%
+    assert not set(DERIVATION) & set(CONFIRMATION)
+
+
+def test_every_scenario_either_layer_can_build_is_in_exactly_one_half():
+    from cp_llm_eval.benchmark_diagnostics import CONFIRMATION, DERIVATION, split_of
+    from cp_simulation.donor_scenarios import DONOR_SCENARIOS
+    from cp_simulation.panel_scenarios import PANEL_PROTOCOLS, PANEL_SCENARIOS
+    from cp_simulation.scenarios import SCENARIOS
+
+    built = set(SCENARIOS) | set(PANEL_SCENARIOS) | set(PANEL_PROTOCOLS) | set(DONOR_SCENARIOS)
+    placed = set(DERIVATION) | set(CONFIRMATION)
+    assert built <= placed, sorted(built - placed)
+    assert len(DERIVATION) + len(CONFIRMATION) == len(placed)  # no duplicates
+    assert {split_of(s) for s in DERIVATION} == {"derivation"}
+    assert {split_of(s) for s in CONFIRMATION} == {"confirmation"}
+    with pytest.raises(ValueError, match="neither half"):
+        split_of("Z9")
+
+
+def test_the_corpus_scenarios_are_all_placed():
+    from cp_llm_eval import corpus
+    from cp_llm_eval.benchmark_diagnostics import CONFIRMATION, DERIVATION
+
+    ids = set()
+    for case in corpus.default_cases():
+        prefix, _, rest = case.case_id.partition("-")
+        if prefix in {"cross", "panel", "donor"}:
+            ids.add(rest.split("-")[0])
+    assert ids <= set(DERIVATION) | set(CONFIRMATION)
+
+
+def _frame(scenarios, *, point=1.0, lower=0.5, upper=1.5, truth=1.0, status="fitted"):
+    n = len(scenarios)
+    return pd.DataFrame(
+        {
+            "scenario": scenarios,
+            "n_units": [150] * n,
+            "n_periods": [7] * n,
+            "seed": list(range(n)),
+            "realised_treated_share": [np.nan] * n,
+            "method": ["twfe"] * n,
+            "status": [status] * n,
+            "truth": [truth] * n,
+            "point": [point] * n,
+            "ci_lower": [lower] * n,
+            "ci_upper": [upper] * n,
+        }
+    )
+
+
+def _fake_diagnostics(monkeypatch, seen):
+    from cp_llm_eval import benchmark_diagnostics as module
+
+    def fake(scenario, params, seed, **size):
+        seen.append(scenario)
+        return {m: dict.fromkeys(module.IN_SCOPE, "PASS") for m in module.ESTIMATOR_CHECKS}
+
+    monkeypatch.setattr(module, "diagnostics_for", fake)
+
+
+def test_the_derivation_table_never_touches_a_confirmation_scenario(monkeypatch):
+    from cp_llm_eval.benchmark_diagnostics import CONFIRMATION, derivation_table
+
+    seen: list[str] = []
+    _fake_diagnostics(monkeypatch, seen)
+    rows = _frame(["P1", "P5", "P6", "P7", "S2", "P3", "P4", "G"])
+    table = derivation_table("unused", rows=rows)
+    assert set(table["scenario"]) == {"P1", "P4"}
+    assert not set(seen) & set(CONFIRMATION)
+    assert not set(table["scenario"]) & set(CONFIRMATION)
+
+
+def test_no_derivation_function_names_a_confirmation_scenario():
+    import ast
+    import inspect
+
+    from cp_llm_eval import benchmark_diagnostics as module
+
+    for fn in (
+        module.derivation_table, module._case_id, module.separation,
+        module._applicable_flag, module.candidate_readings, module.split_of,
+    ):  # fmt: skip
+        tree = ast.parse(inspect.getsource(fn).lstrip())
+        literals = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)}
+        assert not literals & set(module.CONFIRMATION), fn.__name__
+
+
+def test_the_error_target_is_computed_from_the_stored_interval_not_a_label(monkeypatch):
+    from cp_llm_eval.benchmark_diagnostics import derivation_table
+
+    _fake_diagnostics(monkeypatch, [])
+    rows = _frame(["P1"] * 4)
+    rows["truth"] = [1.0, 1.0, 1.0, -1.0]
+    rows["ci_lower"] = [0.5, 1.0, 1.1, -2.0]  # covers, covers on the edge, misses above, covers
+    rows["ci_upper"] = [1.5, 2.0, 2.0, -0.5]
+    rows["point"] = [1.0, 1.5, 1.5, 0.5]  # the last has the wrong sign
+    table = derivation_table("unused", rows=rows)
+    assert list(table["covered"]) == [True, True, False, True]
+    assert list(table["error"]) == [False, False, True, False]
+    assert list(table["sign_reversed"]) == [False, False, False, True]
+
+
+def test_the_table_holds_only_fitted_rows(monkeypatch):
+    from cp_llm_eval.benchmark_diagnostics import derivation_table
+
+    _fake_diagnostics(monkeypatch, [])
+    rows = _frame(["P1"] * 3)
+    rows["status"] = ["fitted", "ineligible", "refused"]
+    rows.loc[1:, ["truth", "point", "ci_lower", "ci_upper"]] = np.nan
+    assert len(derivation_table("unused", rows=rows)) == 1
+
+
+def _toy_table(fired_cases, error_cases, unflagged=20):
+    """Fits, one per dataset: `fired_cases` FAIL, the first `error_cases` err, `unflagged` pass."""
+    n = max(fired_cases, error_cases) + unflagged
+    return pd.DataFrame(
+        {
+            "scenario": ["P1"] * n,
+            "method": ["event_study"] * n,
+            "case": [f"c{i}" for i in range(n)],
+            "error": [i < error_cases for i in range(n)],
+            "parallel_trends": ["FAIL" if i < fired_cases else "PASS" for i in range(n)],
+            **{c: ["ABSENT"] * n for c in ("no_anticipation", "absorbing_treatment",
+                                           "sufficient_pre_periods", "donor_contamination",
+                                           "no_concurrent_intervention")},
+        }
+    )
+
+
+def test_separation_is_clustered_by_dataset_and_counts_the_datasets_behind_it():
+    from cp_llm_eval.benchmark_diagnostics import separation
+
+    table = _toy_table(fired_cases=10, error_cases=10)
+    s = separation(table, "event_study", "parallel_trends", "FAIL")
+    assert (s.recall.numerator, s.recall.denominator, s.recall.clusters) == (10, 10, 10)
+    assert (s.cost_of_safety.numerator, s.cost_of_safety.denominator) == (0, 20)
+    assert (s.fired_datasets, s.flagged_error_datasets, s.error_datasets) == (10, 10, 10)
+    # a reading never emitted (ABSENT) does not apply, so it has no separation at all
+    assert separation(table, "event_study", "no_anticipation", "FAIL") is None
+
+
+_FAIL_READING = ("event_study", "parallel_trends", "FAIL")
+
+
+def test_the_give_up_condition_is_the_registered_one_and_counts_datasets():
+    from cp_llm_eval.benchmark_diagnostics import meets_give_up_condition, separation
+
+    def met(fired, errors):
+        s = separation(_toy_table(fired, errors), "event_study", "parallel_trends", "FAIL")
+        return meets_give_up_condition(s)
+
+    assert met(10, 10)  # recall 100%, cost 0%, 10 datasets
+    assert not met(9, 9)  # nine failing datasets is an anecdote, however perfect
+    # on the line: 10 errors flagged of 20 (recall 50%), 10 safe fits flagged of 40 (cost 25%)
+    toy = _toy_table(20, 0, unflagged=40)  # 20 flagged, 40 unflagged
+    toy["error"] = [i < 10 or 20 <= i < 30 for i in range(60)]  # 10 flagged + 10 unflagged err
+    s = separation(toy, "event_study", "parallel_trends", "FAIL")
+    assert s.recall.rate == 0.5
+    assert s.cost_of_safety.rate == 0.25
+    assert meets_give_up_condition(s)
+    # recall below the bar with cost nowhere near it: 10 of 22 errors flagged (45%), cost 10%
+    wide = _toy_table(20, 0, unflagged=100)
+    wide["error"] = [i < 10 or 20 <= i < 32 for i in range(len(wide))]
+    s = separation(wide, *_FAIL_READING)
+    assert round(s.recall.rate, 3) == 0.455 and s.cost_of_safety.rate < 0.25
+    assert not meets_give_up_condition(s)
+    over_cost = toy.copy()
+    over_cost.loc[50, "parallel_trends"] = "FAIL"  # one more safe fit flagged: cost 11/40
+    assert not meets_give_up_condition(separation(over_cost, *_FAIL_READING))
