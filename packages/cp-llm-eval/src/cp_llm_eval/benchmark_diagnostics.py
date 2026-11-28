@@ -455,6 +455,24 @@ def join(
     unknown = sorted({m for m in methods if m not in ESTIMATOR_CHECKS and m not in NO_PANEL_CHECKS})
     if unknown:
         raise KeyError(f"method(s) with no known check table: {unknown}")
+    # Every in-scope check must have a reading for every fitted estimator that emits checks.
+    # A name missing from the recomputed dict is refused here, by name, because the only other
+    # ways to handle it both corrupt the analysis: defaulting it reads as "the check did not
+    # fire", and letting the lookup fail reads as a bug in the join.
+    gaps = sorted(
+        {
+            (m, name)
+            for k, m, ok in zip(keys, methods, fitted, strict=True)
+            if ok and m in ESTIMATOR_CHECKS
+            for name in IN_SCOPE
+            if name not in diagnostics[k][m]
+        }
+    )
+    if gaps:
+        raise KeyError(
+            f"{len(gaps)} estimator/check pair(s) have no recomputed reading, first {gaps[0]}; "
+            "a check with no reading is not a check that passed"
+        )
     extra = pd.DataFrame(
         [
             {
@@ -540,8 +558,15 @@ def derivation_table(
     table = join(fitted, diagnostics)
     table["covered"] = (table["ci_lower"] <= table["truth"]) & (table["truth"] <= table["ci_upper"])
     table["error"] = ~table["covered"]
-    table["sign_reversed"] = (table["truth"] != 0) & (
-        np.sign(table["point"]) != np.sign(table["truth"])
+    # The narrowed predicate `oracle_join.label` uses, and for the same reason: a point
+    # of the wrong sign inside an interval covering zero asserts no direction, so it is
+    # noise rather than a reversal (plan erratum E3). Opposite signs alone flagged five
+    # `cross-F` methods at a point of -0.01 against a truth of 0.04.
+    asserts_direction = (table["ci_lower"] > 0) | (table["ci_upper"] < 0)
+    table["sign_reversed"] = (
+        asserts_direction
+        & (table["truth"] != 0)
+        & (np.sign(table["point"]) != np.sign(table["truth"]))
     )
     table["case"] = [_case_id(r) for r in table.itertuples(index=False)]
     return table
@@ -628,9 +653,18 @@ def meets_give_up_condition(s: Separation) -> bool:
     Fixed in the plan before any derivation figure existed. Counting the datasets behind the
     figure uses the stricter of "datasets the reading fires on" and "datasets where it caught an
     error", so a reading cannot clear the bar on a handful of datasets.
+
+    The condition's wording is "at least 10 independent **FAIL** datasets", which scopes it
+    to readings of a check that failed. A `NOT_TESTABLE` reading is outside it, and reading
+    it in would be the post-hoc widening the condition exists to prevent: measured
+    2026-11-28, `hierarchical_did`'s `NOT_TESTABLE` identification checks score recall 75.7%
+    at a cost of 13.5% and would otherwise clear the bar, while flagging 100 of 100 fits
+    within the design they apply to. The status test is therefore part of the condition, not
+    a filter applied to its result.
     """
     return bool(
-        s.recall is not None
+        s.status == "FAIL"
+        and s.recall is not None
         and s.cost_of_safety is not None
         and s.recall.rate >= 0.5
         and s.cost_of_safety.rate <= 0.25

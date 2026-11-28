@@ -787,3 +787,66 @@ def test_the_give_up_condition_is_the_registered_one_and_counts_datasets():
     over_cost = toy.copy()
     over_cost.loc[50, "parallel_trends"] = "FAIL"  # one more safe fit flagged: cost 11/40
     assert not meets_give_up_condition(separation(over_cost, *_FAIL_READING))
+
+
+def test_a_check_with_no_recomputed_reading_is_refused_not_read_as_passing():
+    """The gap this closes was found by a mutation nothing caught.
+
+    Replacing `diagnostics[k][m][name]` with `.get(name, "PASS")` passed the whole suite:
+    no fixture omitted an in-scope check for an estimator that emits checks, so a silent
+    default would have entered the analysis as "the check did not fire".
+    """
+    from cp_llm_eval.benchmark_diagnostics import IN_SCOPE, join, row_key
+
+    rows = _frame(["P1"] * 1)
+    rows["method"] = ["event_study"]
+    key = row_key(rows.scenario[0], rows.n_units[0], rows.n_periods[0], rows.seed[0])
+    full = {key: {"event_study": {name: "PASS" for name in IN_SCOPE}}}
+    assert list(join(rows, full)["parallel_trends"]) == ["PASS"]
+    short = {key: {"event_study": {n: "PASS" for n in IN_SCOPE if n != "parallel_trends"}}}
+    with pytest.raises(KeyError, match="no recomputed reading"):
+        join(rows, short)
+
+
+def test_a_reading_of_anything_but_fail_cannot_meet_the_condition():
+    """The condition says "10 independent FAIL datasets", and that scopes it.
+
+    Measured 2026-11-28: `hierarchical_did`'s `NOT_TESTABLE` identification checks score
+    recall 75.7% at a cost of 13.5% on the real derivation table, which clears every other
+    clause. Admitting them would be the post-hoc widening the condition exists to prevent --
+    they fire on 100 of 100 fits within the design they apply to, so their real cost of
+    safety there is 100%.
+    """
+    from cp_llm_eval.benchmark_diagnostics import meets_give_up_condition, separation
+
+    table = _toy_table(fired_cases=12, error_cases=12)
+    passes = separation(table, "event_study", "parallel_trends", "FAIL")
+    assert meets_give_up_condition(passes)  # the same figures, read as a FAIL
+    untestable = table.assign(
+        parallel_trends=table["parallel_trends"].replace("FAIL", "NOT_TESTABLE")
+    )
+    reading = separation(untestable, "event_study", "parallel_trends", "NOT_TESTABLE")
+    assert reading is not None
+    assert reading.recall.rate == passes.recall.rate
+    assert reading.flagged_error_datasets == passes.flagged_error_datasets
+    assert not meets_give_up_condition(reading)
+
+
+def test_a_wrong_signed_point_inside_an_interval_covering_zero_is_not_a_reversal(monkeypatch):
+    """The narrowed predicate of erratum E3, which `oracle_join.label` also uses.
+
+    Opposite signs alone flagged five `cross-F` methods at a point of -0.01 against a truth
+    of 0.04, every interval covering the truth. A narrative can only mislead about direction
+    if it asserts one.
+    """
+    from cp_llm_eval.benchmark_diagnostics import derivation_table
+
+    _fake_diagnostics(monkeypatch, [])
+    rows = _frame(["P1"] * 3)
+    rows["truth"] = [0.04, 0.04, -1.0]
+    rows["point"] = [-0.01, -0.01, 0.5]
+    # First covers zero (asserts nothing), second excludes it, third excludes it.
+    rows["ci_lower"] = [-0.5, -0.9, -2.0]
+    rows["ci_upper"] = [0.5, -0.1, -0.5]
+    table = derivation_table("unused", rows=rows)
+    assert list(table["sign_reversed"]) == [False, True, True]
