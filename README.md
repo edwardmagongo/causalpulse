@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
-![Tests](https://img.shields.io/badge/Python%20tests-3%2C944-brightgreen)
+![Tests](https://img.shields.io/badge/Python%20tests-4%2C114-brightgreen)
 
 A causal inference and experimentation platform. Given an intervention and an outcome,
 CausalPulse estimates what would have happened without the intervention, how large the effect
@@ -50,7 +50,7 @@ never claims more certainty than the diagnostics support.
   A 200-interpretation study with 150 hand-labelled statements found the commonest remaining
   misreading, turned it into a verifier rule, and reports its own judge's 5.1% sensitivity as the
   weakness it is. See [Interpretation](#interpretation).
-- **3,970 Python tests, 513 dashboard unit tests and 25 browser tests**, plus gates that bring
+- **4,114 Python tests, 513 dashboard unit tests and 25 browser tests**, plus gates that bring
   up the demo stack, the production stack behind TLS, and the real deploy script against a local
   registry. See [Tests](#tests).
 
@@ -296,8 +296,8 @@ Routes, keys, limits and the dashboard's session and failure handling:
 
 | Gate | What it covers |
 |---|---|
-| `make check` | Lint (ruff), strict mypy, the import contracts, and all 3,970 Python tests, with warnings as errors |
-| `make test-fast` | The 3,891 tests outside the slow tier |
+| `make check` | Lint (ruff), strict mypy, the import contracts, and all 4,114 Python tests, with warnings as errors |
+| `make test-fast` | The 4,035 tests outside the slow tier |
 | `make test-slow` | The slow recovery harnesses, which score estimators over many seeds |
 | `make check-services` | The API and worker tests, against a real Postgres and Redis |
 | `make check-web` | The dashboard's lint, type checks and 513 unit tests |
