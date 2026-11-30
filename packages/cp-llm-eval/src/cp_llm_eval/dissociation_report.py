@@ -686,7 +686,7 @@ def render(
         "",
         "## 7. C5: no abstention rule is derivable, against a bar fixed in advance",
         "",
-        "The pre-registered give-up condition, fixed in the plan before any derivation figure"
+        "The pre-registered give-up condition, fixed in writing before any derivation figure"
         " existed: the best single reading must reach **recall at or above 50% with a cost of"
         " safety at or below 25%, on at least 10 independent failing datasets**. Short of"
         " that, the rule is reported as underivable and the negative result stands as the"

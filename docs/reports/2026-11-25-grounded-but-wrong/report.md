@@ -98,7 +98,7 @@ On every donor case both identification assumptions are `NOT_TESTABLE` -- there 
 
 ## 7. C5: no abstention rule is derivable, against a bar fixed in advance
 
-The pre-registered give-up condition, fixed in the plan before any derivation figure existed: the best single reading must reach **recall at or above 50% with a cost of safety at or below 25%, on at least 10 independent failing datasets**. Short of that, the rule is reported as underivable and the negative result stands as the finding.
+The pre-registered give-up condition, fixed in writing before any derivation figure existed: the best single reading must reach **recall at or above 50% with a cost of safety at or below 25%, on at least 10 independent failing datasets**. Short of that, the rule is reported as underivable and the negative result stands as the finding.
 
 The derivation half holds 8200 fitted rows over 1679 distinct datasets, of which 1162 miss the truth. Every reading the diagnostics can express was scored against that error target -- never against scenario identity, which would measure a scenario classifier rather than a rule.
 
